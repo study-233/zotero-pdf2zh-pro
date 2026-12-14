@@ -45,7 +45,7 @@ export function DownloadSection({ version }: { version: string }) {
             </a>
           </div>
           <p className="mt-4 text-base text-muted-foreground">
-            Windows x64、Windows 11 ARM64 和 Apple Silicon Mac 用户可在「翻译服务」中安装本地引擎。已有服务可沿用原地址和数据。
+            Windows 10/11 x64、Windows 11 ARM64 和 Apple Silicon Mac（macOS 14 及以上）用户可在「翻译服务」中安装本地引擎。已有服务可沿用原地址和数据。
           </p>
           <h3 className="mt-10 mb-3 text-lg font-medium">需要独立服务？</h3>
           <div

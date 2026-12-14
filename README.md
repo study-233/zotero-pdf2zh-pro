@@ -42,7 +42,7 @@
 <a id="installation"></a>
 <a id="2-安装-zotero-插件"></a>
 
-**2. 准备翻译引擎。** Windows 10/11 x64、Windows 11 ARM64 和 Apple Silicon Mac 用户可在插件设置的「翻译服务」中点击「安装本地引擎」，或用「选择安装位置…」指定磁盘。已有服务可填写原地址并点击「测试连接」。
+**2. 准备翻译引擎。** Windows 10/11 x64、Windows 11 ARM64 和 Apple Silicon Mac（macOS 14 及以上）用户可在插件设置的「翻译服务」中点击「安装本地引擎」，或用「选择安装位置…」指定磁盘。已有服务可填写原地址并点击「测试连接」。
 
 需要独立服务时，可用 [Windows x64 安装器](https://github.com/study-233/zotero-pdf2zh-pro/releases/latest/download/zotero-pdf2zh-pro-windows-x64-setup.exe)、[Homebrew](docs/user-guide.md#macos) 或 [Linux / Docker / uv](docs/user-guide.md#advanced)。Intel Mac 可沿用已有服务。
 
@@ -82,7 +82,7 @@
 
 | 问题 | 处理 |
 | --- | --- |
-| 无法连接服务 | 点击「检查本地服务」重试引擎安装；独立服务检查控制中心或 `brew services list`，并核对地址。 |
+| 无法连接服务 | 在「翻译服务」中点击「测试连接」。引擎下载失败时，检查网络和磁盘空间后重试。使用独立服务时，确认服务已启动并核对地址。 |
 | 服务已连接，API 测试失败 | 核对服务商的 API 地址、Key 和模型。 |
 | 已完成却没有附件 | 在任务列表点击「重试导入」。标为「待补译」的附件可在修复原因后继续补译。 |
 

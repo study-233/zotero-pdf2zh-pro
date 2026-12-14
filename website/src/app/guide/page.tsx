@@ -44,7 +44,7 @@ export default function Guide() {
       </Link>
       <h2 className="mt-10 text-xl font-semibold">需要独立本地服务？</h2>
       <p className="text-muted-foreground">
-        Windows x64、Windows 11 ARM64 和 Apple Silicon Mac 可直接使用插件引擎。已有服务可沿用原地址和数据，也可按下方方式独立安装。
+        Windows 10/11 x64、Windows 11 ARM64 和 Apple Silicon Mac（macOS 14 及以上）可直接使用插件引擎。已有服务可沿用原地址和数据，也可按下方方式独立安装。
       </p>
       <Cards>
         <Card icon={<MonitorIcon />} title="Windows" href="/guide/windows/">
