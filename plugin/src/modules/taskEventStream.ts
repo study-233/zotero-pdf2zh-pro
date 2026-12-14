@@ -3,7 +3,7 @@ import { ServerTaskEvent } from "./pdf2zhTypes";
 export type TaskEventStreamState = "connecting" | "open" | "error" | "closed";
 
 type TaskEventStreamEntry = {
-    source: EventSource;
+    source?: EventSource;
     state: TaskEventStreamState;
     lastActivityAt: number;
     activityExpectedSince?: number;
@@ -18,14 +18,13 @@ type TaskEventStreamCallbacks = {
 
 export class TaskEventStream {
     private streams = new Map<string, TaskEventStreamEntry>();
-    private states = new Map<string, TaskEventStreamState>();
 
     constructor(private callbacks: TaskEventStreamCallbacks) {}
 
     sync(serverUrls: Set<string>, activeServerUrls = new Set<string>()): void {
         for (const [serverUrl, entry] of this.streams) {
             if (!serverUrls.has(serverUrl)) {
-                entry.source.close();
+                entry.source?.close();
                 this.streams.delete(serverUrl);
                 this.setState(serverUrl, "closed");
             }
@@ -49,7 +48,7 @@ export class TaskEventStream {
                     now - Math.max(expectedSince, entry.lastActivityAt) >=
                         STREAM_STALE_MS
                 ) {
-                    entry.source.close();
+                    entry.source?.close();
                     this.streams.delete(serverUrl);
                     this.setState(serverUrl, "error");
                 }
@@ -64,8 +63,7 @@ export class TaskEventStream {
         let connected = 0;
         let hasErrors = false;
 
-        for (const [serverUrl] of this.streams) {
-            const state = this.states.get(serverUrl);
+        for (const { state } of this.streams.values()) {
             if (state === "open") {
                 connected += 1;
             }
@@ -99,6 +97,12 @@ export class TaskEventStream {
                 `${serverUrl}/tasks/events?snapshot=active`,
             );
         } catch (error) {
+            // Retain a failed attempt until the same watchdog as a stalled
+            // socket fires. Frequent UI refreshes must not create a retry loop.
+            this.streams.set(serverUrl, {
+                state: "error",
+                lastActivityAt: Date.now(),
+            });
             this.setState(serverUrl, "error");
             ztoolkit.log("创建任务进度事件连接失败", error);
             return;
@@ -122,11 +126,17 @@ export class TaskEventStream {
             } catch (_error) {
                 return;
             }
+            if (
+                !event ||
+                !["task", "snapshot", "deleted", "resync"].includes(event.type)
+            )
+                return;
             this.streams.get(serverUrl)!.lastActivityAt = Date.now();
             this.callbacks.onTaskEvent(serverUrl, event);
         };
         source.onerror = () => {
-            if (this.streams.get(serverUrl)?.source !== source) return;
+            const entry = this.streams.get(serverUrl);
+            if (entry?.source !== source || entry.state === "error") return;
             this.setState(serverUrl, "error");
             ztoolkit.log(`任务进度事件连接异常: ${serverUrl}`);
         };
@@ -134,7 +144,6 @@ export class TaskEventStream {
     }
 
     private setState(serverUrl: string, state: TaskEventStreamState): void {
-        this.states.set(serverUrl, state);
         const entry = this.streams.get(serverUrl);
         if (entry) {
             entry.state = state;

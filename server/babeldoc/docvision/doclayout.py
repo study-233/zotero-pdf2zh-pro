@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import logging
 import platform
 import re
@@ -7,6 +8,7 @@ from collections.abc import Generator
 
 import cv2
 import numpy as np
+from filelock import FileLock
 
 from babeldoc.docvision.base_doclayout import DocLayoutModel
 from babeldoc.docvision.base_doclayout import YoloResult
@@ -27,6 +29,7 @@ import pymupdf
 
 import babeldoc.format.pdf.document_il.il_version_1
 from babeldoc.assets.assets import get_doclayout_onnx_model_path
+from babeldoc.const import CACHE_FOLDER
 
 # from huggingface_hub import hf_hub_download
 
@@ -35,6 +38,32 @@ logger = logging.getLogger(__name__)
 
 # 检测操作系统类型
 os_name = platform.system()
+
+
+def _coreml_session(model_bytes):
+    # ORT's default key for an in-memory model can miss changes to weights.
+    # Isolate compiled graphs by the exact static model, runtime and host.
+    digest = hashlib.sha256(model_bytes)
+    digest.update(f"|{onnxruntime.__version__}|{platform.machine()}|{platform.release()}".encode())
+    directory = CACHE_FOLDER / "models" / "coreml" / digest.hexdigest()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        # A second process must not load a partially compiled graph.
+        with FileLock(directory / "compile.lock", timeout=5):
+            return onnxruntime.InferenceSession(model_bytes, providers=[
+                ("CoreMLExecutionProvider", {"ModelCacheDirectory": str(directory)}),
+                "CPUExecutionProvider",
+            ])
+    except Exception as error:
+        # Read-only or corrupt cache, or an older runtime without the option.
+        logger.warning("CoreML cache unavailable (%s), retrying without cache", type(error).__name__)
+    try:
+        return onnxruntime.InferenceSession(model_bytes, providers=[
+            "CoreMLExecutionProvider", "CPUExecutionProvider",
+        ])
+    except Exception as error:
+        logger.warning("CoreML initialization failed (%s), using CPU", type(error).__name__)
+    return onnxruntime.InferenceSession(model_bytes, providers=["CPUExecutionProvider"])
 
 
 class OnnxModel(DocLayoutModel):
@@ -47,8 +76,6 @@ class OnnxModel(DocLayoutModel):
         metadata = {d.key: d.value for d in model.metadata_props}
         self._stride = ast.literal_eval(metadata["stride"])
         self._names = ast.literal_eval(metadata["names"])
-        providers = []
-
         available_providers = onnxruntime.get_available_providers()
         use_coreml = os_name == "Darwin" and any(
             re.match(r"coreml", p, re.IGNORECASE) for p in available_providers
@@ -57,25 +84,12 @@ class OnnxModel(DocLayoutModel):
             # Fix input shapes to [1, 3, 1024, 1024] so CoreML can take over
             # 96%+ of the graph nodes (658/681) instead of just 3/823.
             model = self._make_static_model(model, self._FIXED_IMGSZ)
-            providers = [
-                "CoreMLExecutionProvider",
-                "CPUExecutionProvider",
-            ]
-            logger.info(
-                "Using CoreMLExecutionProvider with static input "
-                f"[1, 3, {self._FIXED_IMGSZ}, {self._FIXED_IMGSZ}]"
-            )
+            self.model = _coreml_session(model.SerializeToString())
         else:
-            for provider in available_providers:
-                # disable dml|cuda|
-                # directml/cuda may encounter problems under special circumstances
-                if re.match(r"cpu", provider, re.IGNORECASE):
-                    logger.info(f"Available Provider: {provider}")
-                    providers.append(provider)
-        self.model = onnxruntime.InferenceSession(
-            model.SerializeToString(),
-            providers=providers,
-        )
+            self.model = onnxruntime.InferenceSession(
+                model.SerializeToString(), providers=["CPUExecutionProvider"],
+            )
+        self._using_coreml = use_coreml and "CoreMLExecutionProvider" in self.model.get_providers()
         self.lock = threading.Lock()
 
     @staticmethod
@@ -233,7 +247,17 @@ class OnnxModel(DocLayoutModel):
             new_h, new_w = batch_input.shape[2:]
 
             # Run inference
-            batch_preds = self.model.run(None, {"images": batch_input})[0]
+            try:
+                batch_preds = self.model.run(None, {"images": batch_input})[0]
+            except Exception as error:
+                if not self._using_coreml:
+                    raise
+                logger.warning("CoreML inference failed (%s), retrying this page on CPU", type(error).__name__)
+                self.model = onnxruntime.InferenceSession(
+                    str(self.model_path), providers=["CPUExecutionProvider"],
+                )
+                self._using_coreml = False
+                batch_preds = self.model.run(None, {"images": batch_input})[0]
 
             # Process each prediction in the batch
             for j in range(batch_size_actual):

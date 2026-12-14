@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { URL } from "node:url";
 import ts from "typescript";
 const code = ts.transpileModule(
@@ -224,15 +225,79 @@ test("neighboring repeated words never replace the selection's current-page mean
     assert.ok(result.includes("Our target is current."));
 });
 
-test("unresponsive adjacent pages time out without blocking the current selection", async () => {
-    const f = pdfFixture([["Previous text."], ["Current selected sentence."]]);
-    const original = f.pdf.getPage;
-    f.pdf.getPage = (n) => (n === 1 ? new Promise(() => {}) : original(n));
-    assert.equal(
-        await getSelectionContext(f.reader, 2, "selected"),
-        "Current selected sentence.",
+function timedContext() {
+    const timers = new Set();
+    const api = {};
+    new Function("exports", "setTimeout", "clearTimeout", code)(
+        api,
+        (callback) => {
+            timers.add(callback);
+            return callback;
+        },
+        (callback) => timers.delete(callback),
     );
-});
+    return {
+        read: api.getSelectionContext,
+        timers,
+        async expire() {
+            await setImmediate();
+            assert.equal(timers.size, 1);
+            for (const callback of timers) callback();
+        },
+    };
+}
+
+test(
+    "current-page extraction has a shared deadline and a timeout allows a fresh read",
+    { timeout: 3000 },
+    async () => {
+        const f = pdfFixture([["Current selected sentence."]]);
+        const original = f.pdf.getPage;
+        let calls = 0;
+        f.pdf.getPage = () => {
+            calls++;
+            return new Promise(() => {});
+        };
+        const clock = timedContext();
+        const first = clock.read(f.reader, 1, "  selected  ");
+        const second = clock.read(f.reader, 1, "sentence");
+        await clock.expire();
+        assert.equal(calls, 1);
+        assert.equal(await first, "selected");
+        assert.equal(await second, "sentence");
+        assert.equal(clock.timers.size, 0);
+        f.pdf.getPage = original;
+        assert.equal(
+            await clock.read(f.reader, 1, "selected"),
+            "Current selected sentence.",
+        );
+        assert.equal(clock.timers.size, 0);
+    },
+);
+
+test(
+    "unresponsive adjacent pages time out without blocking the current selection",
+    { timeout: 3000 },
+    async () => {
+        const f = pdfFixture([
+            ["Previous text."],
+            ["Current selected sentence."],
+        ]);
+        const original = f.pdf.getPage;
+        f.pdf.getPage = (n) => (n === 1 ? new Promise(() => {}) : original(n));
+        const clock = timedContext();
+        const result = clock.read(f.reader, 2, "selected");
+        await clock.expire();
+        assert.equal(await result, "Current selected sentence.");
+        assert.equal(clock.timers.size, 0);
+        f.pdf.getPage = original;
+        assert.match(
+            await clock.read(f.reader, 2, "selected"),
+            /Previous text/,
+        );
+        assert.equal(clock.timers.size, 0);
+    },
+);
 
 test("missing bridges and invalid pages keep a bounded selection fallback", async () => {
     const selected = "s".repeat(15000);

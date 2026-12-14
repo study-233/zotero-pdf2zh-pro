@@ -1,9 +1,11 @@
 import json
+import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -181,6 +183,52 @@ class SelectionCacheTests(unittest.TestCase):
         other = self.service_instance()
         self.assertEqual(other.translate({**self.data, 'allowGenerate': False}, self.memory)['translation'], '新结果')
 
+    def test_hot_results_and_manual_terms_skip_disk_and_match_glossary_once(self):
+        data = {**self.data, 'mode': 'translate', 'text': 'The bank lends money.',
+                'glossaryEntries': [{'source': 'bank', 'target': '银行'}]}
+        with patch.object(self.service, '_generate', return_value=self.answer('银行提供贷款。')):
+            self.service.translate(data, self.memory)
+        with patch('text_translation.SelectionCache') as store, \
+             patch('text_translation.TextTranslationService._terms', wraps=self.service._terms) as match:
+            self.assertTrue(self.service.translate(data, self.memory)['cached'])
+            self.assertEqual(self.service.translate({**data, 'text': 'bank'}, self.memory)['provider'], 'glossary')
+            self.assertEqual(match.call_count, 2)
+            store.assert_not_called()
+
+    def test_finished_generations_are_released_on_success_and_error(self):
+        with patch.object(self.service, '_generate', side_effect=[
+            self.answer(entry=self.entry), TextTranslationError('provider_error')
+        ]):
+            self.service.translate(self.data, self.memory)
+            with self.assertRaises(TextTranslationError):
+                self.service.translate({**self.data, 'text': 'other'}, self.memory)
+        self.service.executor.shutdown()
+        self.assertFalse(self.service.pending)
+        self.assertFalse(self.service.generations)
+
+    def test_clear_prevents_new_requests_from_joining_the_cleared_generation(self):
+        entered, release = threading.Event(), threading.Event()
+        data = {**self.data, 'mode': 'translate'}
+
+        def generate(*args):
+            if not entered.is_set():
+                entered.set()
+                release.wait(2)
+                return self.answer('旧译文')
+            return self.answer('新译文')
+
+        with patch.object(self.service, '_generate', side_effect=generate), ThreadPoolExecutor(1) as pool:
+            old = pool.submit(self.service.translate, data, self.memory)
+            try:
+                self.assertTrue(entered.wait(1))
+                self.service.clear_cache(self.memory)
+                self.assertEqual(self.service.translate(data, self.memory)['translation'], '新译文')
+            finally:
+                release.set()
+            self.assertFalse(old.result(2)['saved'])
+        other = self.service_instance()
+        self.assertEqual(other.translate({**data, 'allowGenerate': False}, self.memory)['translation'], '新译文')
+
     def test_clear_keeps_dictionary_and_prevents_inflight_translation_repopulation(self):
         with patch.object(self.service, '_generate', return_value=self.answer(entry=self.entry)):
             self.service.translate(self.data, self.memory)
@@ -209,6 +257,28 @@ class SelectionCacheTests(unittest.TestCase):
         self.assertIsNone(cache.get('b'))
         self.assertIsNotNone(cache.get('a'))
         self.assertIsNotNone(cache.get('dictionary'))
+
+    def test_legacy_cache_preserves_dictionary_and_equal_timestamp_eviction_order(self):
+        path = Path(self.temp.name) / 'legacy.sqlite3'
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('''CREATE TABLE selection_results (
+                key TEXT PRIMARY KEY, kind TEXT NOT NULL, result TEXT NOT NULL,
+                accessed REAL NOT NULL, created REAL NOT NULL)''')
+            db.execute('CREATE INDEX selection_lru ON selection_results(kind, accessed)')
+            db.executemany('INSERT INTO selection_results VALUES (?, ?, ?, 1, 1)', [
+                ('dict', 'dictionary', json.dumps({'translation': '词条'})),
+                ('c', 'translate', json.dumps({'translation': 'c'})),
+                ('b', 'context', json.dumps({'translation': 'b'})),
+            ])
+        cache = SelectionCache(path)
+        cache.MAX_ROWS = 2
+        with patch('selection_cache.time.time', return_value=1):
+            cache.put('a', 'translate', {'translation': 'a'})
+        self.assertEqual(cache.get('dict')['translation'], '词条')
+        self.assertEqual(cache.get('b')['translation'], 'b')
+        self.assertIsNone(cache.get('c'))
+        with closing(cache.connect()) as db:
+            self.assertEqual(db.execute("SELECT accessed FROM selection_results WHERE key='dict'").fetchone()[0], 1)
 
     def test_model_dictionary_json_validation_and_context_prompt(self):
         translator = SimpleNamespace(resolved_protocol='chat_completions', model='one',

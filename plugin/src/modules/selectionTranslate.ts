@@ -39,8 +39,7 @@ import { stopSelectionAudio } from "./selectionAudio";
 import {
     saveFavorite,
     deleteFavorite,
-    listFavorites,
-    favoriteIdentity,
+    findFavoriteId,
     favoriteLibrary,
     type SelectionFavorite,
 } from "./selectionFavorites";
@@ -107,6 +106,16 @@ function checkedResult(value: unknown, memory: boolean): MemoryResult {
     return result;
 }
 
+// Reuse a successful cache probe only for the remainder of this selection.
+// Retries, manual refreshes and source changes negotiate with the server again.
+type SelectionPreparation = {
+    miss?: {
+        serverUrl: string;
+        capability: Awaited<ReturnType<SelectionRequest["post"]>>;
+        context: string;
+    };
+};
+
 export async function lookupSelection(
     request: SelectionRequest,
     serverUrl: string,
@@ -114,8 +123,10 @@ export async function lookupSelection(
     text: string,
     page: number | undefined,
     targetLang: string,
+    preparation?: SelectionPreparation,
 ): Promise<MemoryResult> {
-    await ensureEngine(serverUrl);
+    if (preparation?.miss?.serverUrl !== serverUrl)
+        await ensureEngine(serverUrl);
     const response = await request.post(
         `${serverUrl.replace(/\/$/, "")}/translation-lookup`,
         {
@@ -163,6 +174,7 @@ export async function translateSelection(
         onDelta?: (text: string) => void;
         onStreamStart?: () => void;
         plain?: boolean;
+        preparation?: SelectionPreparation;
     } = {},
 ): Promise<MemoryResult> {
     let selectionProvider =
@@ -185,7 +197,9 @@ export async function translateSelection(
         else selectionProvider = "bing";
     if (!options.mode && selectionProvider === "profile" && !settings.apiConfig)
         selectionProvider = "bing";
-    await ensureEngine(settings.serverUrl);
+    const miss = options.preparation?.miss;
+    const prepared = miss?.serverUrl === settings.serverUrl ? miss : undefined;
+    if (!prepared) await ensureEngine(settings.serverUrl);
     const needsCodexProxy =
         selectionProvider === "profile" &&
         settings.service === "codex" &&
@@ -193,6 +207,7 @@ export async function translateSelection(
         !!settings.apiConfig?.proxyMode &&
         settings.apiConfig.proxyMode !== "inherit";
     let stream = false;
+    let capability = prepared?.capability;
     const wantsStream =
         !options.plain &&
         !options.mode &&
@@ -208,7 +223,7 @@ export async function translateSelection(
         settings.service === "chatgpt" ||
         wantsStream
     ) {
-        const capability = await request.post(
+        capability ??= await request.post(
             `${settings.serverUrl.replace(/\/$/, "")}/selection-capabilities`,
             {},
             10000,
@@ -322,8 +337,15 @@ export async function translateSelection(
     if (
         options.allowGenerate === false &&
         (response.data as MemoryResult)?.status === "miss"
-    )
+    ) {
+        if (options.preparation && capability?.ok)
+            options.preparation.miss = {
+                serverUrl: settings.serverUrl,
+                capability,
+                context,
+            };
         return response.data as MemoryResult;
+    }
     const result = checkedResult(response.data, false);
     if (options.mode === "context" && result.contextMeaning !== undefined) {
         try {
@@ -416,6 +438,9 @@ function invalidate(state: ReaderState) {
     state.version++;
     if (state.timer !== undefined) clearTimeout(state.timer);
     state.timer = undefined;
+    state.onDelta = undefined;
+    state.onStreamStart = undefined;
+    state.onStreamEnd = undefined;
     state.request?.abort();
     state.request = undefined;
     state.dictionaryRequest?.abort();
@@ -577,6 +602,7 @@ function createLearning(
     let contextValue = state.context?.text || "";
     let automaticDone = false;
     let initializing = true;
+    const preparation: SelectionPreparation = {};
     let freeFallback = !modelAvailable && !modelError;
     const popup = state.popup!;
     const view: SelectionLearning = {
@@ -646,6 +672,7 @@ function createLearning(
                     ...(mode !== "translate" ? { mode } : {}),
                     refresh,
                     allowGenerate,
+                    preparation: initializing ? preparation : undefined,
                     freeFallback: mode === "translate" && freeFallback,
                     onDelta: mode === "translate" ? state.onDelta : undefined,
                     onStreamStart:
@@ -750,6 +777,7 @@ function createLearning(
         }
     }
     return {
+        preparation,
         restorePersonal() {
             refreshMode = "dictionary";
             view.refreshHidden = !modelAvailable;
@@ -779,6 +807,7 @@ function createLearning(
         },
         ready() {
             initializing = false;
+            preparation.miss = undefined;
             view.busy = false;
             render();
         },
@@ -1123,14 +1152,20 @@ async function showSelection(
         const ownerView = (state.popup = present(kind, sameSelection));
         if (previousResult) ownerView.render(previousResult);
         else ownerView.loading("正在查询…");
+        // A pinned card can outlive a cancelled request on tab switch. Only
+        // the controls still attached to that card may start a new request.
+        const canRestart = () =>
+            !state.disposed &&
+            !state.dismissed &&
+            state.popup === ownerView &&
+            ownerView.controls === controls;
         const restart = (
             query = text,
             bypassCache = false,
             normal = false,
             mode: "lookup" | "translate" | undefined = kind,
         ) => {
-            if (state.disposed || state.dismissed || state.popup !== ownerView)
-                return;
+            if (!canRestart()) return;
             remember();
             invalidate(state);
             void showSelection(
@@ -1171,10 +1206,12 @@ async function showSelection(
                 ...models,
             ],
             onDictionary(source) {
+                if (!canRestart()) return;
                 setPref("selectionDictionary", source);
                 restart();
             },
             onTranslation(source) {
+                if (!canRestart()) return;
                 setPref(
                     "selectionTranslationProvider",
                     source === "bing" ? "bing" : "profile",
@@ -1271,7 +1308,6 @@ async function showSelection(
                 }
             };
         }
-        state.popup.setControls(controls);
         const favoriteAction = async (update = false) => {
             const popup = state.popup!;
             const result = popup.result;
@@ -1373,11 +1409,11 @@ async function showSelection(
                     );
             }
         };
-        const currentFavorite = async () => {
+        const currentFavoriteId = async () => {
             const attachment =
                 state.reader.itemID && Zotero.Items.get(state.reader.itemID);
             if (!attachment) return undefined;
-            const identity = favoriteIdentity({
+            return findFavoriteId({
                 library: favoriteLibrary(attachment.libraryID),
                 attachmentKey: attachment.key,
                 pageIndex:
@@ -1385,9 +1421,6 @@ async function showSelection(
                 rects: state.position?.rects,
                 word: text,
             });
-            return (await listFavorites()).find(
-                (entry) => favoriteIdentity(entry) === identity,
-            );
         };
         let favoriteChanged = false;
         const toggleFavorite = async (update = false) => {
@@ -1396,10 +1429,10 @@ async function showSelection(
             controls!.favoriteBusy = true;
             state.popup!.setControls(controls!);
             try {
-                const existing = await currentFavorite();
+                const existing = await currentFavoriteId();
                 if (!current()) return;
-                if (existing && !update) {
-                    await deleteFavorite(existing.id);
+                if (existing !== undefined && !update) {
+                    await deleteFavorite(existing);
                     if (current()) {
                         controls!.favorite = false;
                         state.popup!.showNotice(
@@ -1421,6 +1454,13 @@ async function showSelection(
         if (route.dictionary) {
             controls.onFavorite = () => void toggleFavorite();
             controls.onUpdateFavorite = () => void toggleFavorite(true);
+            void currentFavoriteId()
+                .then((id) => {
+                    if (!current() || favoriteChanged) return;
+                    controls!.favorite = id !== undefined;
+                    state.popup!.setControls(controls!);
+                })
+                .catch(() => {});
         }
         controls.onShowFavorites = () =>
             void openFavoritesPane(state.reader).catch(() =>
@@ -1432,13 +1472,6 @@ async function showSelection(
         controls.onReloginChatGPT = () =>
             addon.hooks.onDialogEvents("reloginChatGPT");
         state.popup.setControls(controls);
-        void currentFavorite()
-            .then((entry) => {
-                if (!current() || favoriteChanged) return;
-                controls!.favorite = Boolean(entry);
-                state.popup!.setControls(controls!);
-            })
-            .catch(() => {});
         state.onDelta = (delta) => {
             if (!current()) return;
             partial += delta;
@@ -1548,9 +1581,9 @@ async function showSelection(
                 learning.refreshDictionary(() => restart(text, true));
                 return;
             }
-        }
-        if (dictionaryEligible && (await learning.dictionary(false))) return;
-        if (dictionaryEligible) {
+            // An aborted enrichment may still resolve as a miss after the
+            // same card has been reused for a different word.
+            if ((await learning.dictionary(false)) || !current()) return;
             state.popup.render({
                 kind: "missing",
                 text: getString("selection-dictionary-miss"),
@@ -1575,6 +1608,7 @@ async function showSelection(
                 text,
                 page,
                 settings.targetLang,
+                learning.preparation,
             );
         } catch {
             if (!current()) return;
@@ -1614,7 +1648,8 @@ async function showSelection(
         const context =
             !learning.freeFallback &&
             getPref("selectionTranslationProvider") === "profile"
-                ? await getSelectionContext(state.reader, page, text)
+                ? (learning.preparation.miss?.context ??
+                  (await getSelectionContext(state.reader, page, text)))
                 : "";
         if (!current()) return;
         stage = "translate";
@@ -1627,6 +1662,7 @@ async function showSelection(
             context,
             {
                 freeFallback: learning.freeFallback,
+                preparation: learning.preparation,
                 refresh,
                 plain,
                 onDelta: state.onDelta,
@@ -1664,19 +1700,13 @@ async function showSelection(
     } catch (error) {
         if (!current()) return;
         recordDiagnostic(`selection_${stage}_failed`);
-        learning?.failed(() => {
-            if (current())
-                void showSelection(state, version, anchor, text, page, true);
-        });
         const message =
             stage === "source_lookup"
                 ? getString("source-lookup-failed")
                 : stage === "popup"
                   ? getString("selection-error-popup")
                   : selectionFailure(error);
-        if (message === getString("selection-error-stream") && controls)
-            controls.onPlainRetry = () => restartPlain();
-        function restartPlain() {
+        function retry(asPlain = plain) {
             if (!current()) return;
             invalidate(state);
             void showSelection(
@@ -1686,10 +1716,13 @@ async function showSelection(
                 text,
                 page,
                 true,
-                true,
+                asPlain,
                 requestedAction,
             );
         }
+        learning?.failed(() => retry());
+        if (message === getString("selection-error-stream") && controls)
+            controls.onPlainRetry = () => retry(true);
         try {
             if (!state.popup?.alive) throw new SelectionError();
             state.popup.render(

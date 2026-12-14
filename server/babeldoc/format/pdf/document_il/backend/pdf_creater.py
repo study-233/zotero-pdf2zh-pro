@@ -1,15 +1,18 @@
 import io
 import itertools
+import json
 import logging
 import math
-import os
 import re
+import subprocess
+import sys
 import time
 import unicodedata
 from abc import ABC
 from abc import abstractmethod
-from multiprocessing import Process
+from contextlib import suppress
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import freetype
 import pymupdf
@@ -552,61 +555,66 @@ def reproduce_cmap(doc):
     return doc
 
 
-def _subset_fonts_process(pdf_path, output_path):
-    """Function to run in subprocess for font subsetting.
-
-    Args:
-        pdf_path: Path to the PDF file to subset
-        output_path: Path where to save the result
-    """
+def _run_pdf_worker(source, target, options, timeout, config):
+    """Keep native crashes isolated and reap the child on timeout or cancellation."""
+    config.raise_if_cancelled()
+    command = [
+        sys.executable, "-P", str(Path(__file__).with_name("pdf_worker.py")),
+        str(source), str(target), json.dumps(options),
+    ]
     try:
-        pdf = pymupdf.open(pdf_path)
-        pdf.subset_fonts(fallback=False)
-        pdf.save(output_path)
-        # 返回 0 表示成功
-        os._exit(0)
-    except Exception as e:
-        logger.error(f"Error in font subsetting subprocess: {e}")
-        # 返回 1 表示失败
-        os._exit(1)
-
-
-def _save_pdf_clean_process(
-    pdf_path,
-    output_path,
-    garbage=1,
-    deflate=True,
-    clean=True,
-    deflate_fonts=True,
-    linear=False,
-):
-    """Function to run in subprocess for saving PDF with clean=True which can be time-consuming.
-
-    Args:
-        pdf_path: Path to the PDF file to save
-        output_path: Path where to save the result
-        garbage: Garbage collection level (0, 1, 2, 3, 4)
-        deflate: Whether to deflate the PDF
-        clean: Whether to clean the PDF
-        deflate_fonts: Whether to deflate fonts
-        linear: Whether to linearize the PDF
-    """
-    try:
-        pdf = pymupdf.open(pdf_path)
-        pdf.save(
-            output_path,
-            garbage=garbage,
-            deflate=deflate,
-            clean=clean,
-            deflate_fonts=deflate_fonts,
-            linear=linear,
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        # 返回 0 表示成功
-        os._exit(0)
-    except Exception as e:
-        logger.error(f"Error in save PDF with clean=True subprocess: {e}")
-        # 返回 1 表示失败
-        os._exit(1)
+    except OSError as error:
+        logger.warning("PDF worker unavailable (%s)", type(error).__name__)
+        return False
+    deadline = time.monotonic() + timeout
+    try:
+        while process.poll() is None:
+            config.raise_if_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("PDF worker exceeded %ss", timeout)
+                return False
+            try:
+                process.wait(timeout=min(remaining, 0.1))
+            except subprocess.TimeoutExpired:
+                continue
+        config.raise_if_cancelled()
+        return process.returncode == 0
+    finally:
+        if process.poll() is None:
+            with suppress(ProcessLookupError):
+                process.terminate()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                process.wait()
+
+
+def discard_temporary_pdf(path):
+    # Windows scanners may briefly retain a handle. Preserve the task's real
+    # error (especially cancellation) if immediate cleanup is impossible.
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        logger.warning("Temporary PDF cleanup failed (%s)", type(error).__name__)
+
+
+def open_checked_pdf(path, page_count):
+    """A successful exit alone does not guarantee a complete PDF."""
+    pdf = pymupdf.open(path)
+    try:
+        if not pdf.is_pdf or pdf.is_repaired or len(pdf) != page_count:
+            raise ValueError("Incomplete PDF output")
+        return pdf
+    except BaseException:
+        pdf.close()
+        raise
 
 
 class PDFCreater:
@@ -1220,75 +1228,22 @@ class PDFCreater:
     def subset_fonts_in_subprocess(
         pdf: pymupdf.Document, translation_config: TranslationConfig, tag: str
     ) -> pymupdf.Document:
-        """Run font subsetting in a subprocess with timeout.
-
-        Args:
-            pdf: The PDF document object
-            translation_config: Translation configuration
-
-        Returns:
-            Path to the PDF with subsetted fonts, or original path if subsetting failed or timed out
-        """
-        original_pdf = pdf
-        # Create temporary file paths
-        temp_input = str(
-            translation_config.get_working_file_path(f"temp_subset_input_{tag}.pdf")
-        )
-        temp_output = str(
-            translation_config.get_working_file_path(f"temp_subset_output_{tag}.pdf")
-        )
-
-        # Save PDF to temporary file without subsetting
-        pdf.save(temp_input)
-
-        # Create and start subprocess
-        process = Process(target=_subset_fonts_process, args=(temp_input, temp_output))
-        process.start()
-
-        # Wait for subprocess with timeout (1 minute)
-        timeout = 60  # 1 minutes in seconds
-        start_time = time.time()
-
-        while process.is_alive():
-            if time.time() - start_time > timeout:
-                logger.warning(
-                    f"Font subsetting timeout after {timeout} seconds, terminating subprocess"
-                )
-                process.terminate()
-                try:
-                    process.join(5)  # Give it 5 seconds to clean up
-                    if process.is_alive():
-                        logger.warning("Subprocess did not terminate, killing it")
-                        process.kill()
-                        process.terminate()
-                        process.kill()
-                        process.terminate()
-                        process.kill()
-                        process.terminate()
-                except Exception as e:
-                    logger.error(f"Error terminating font subsetting process: {e}")
-
-                return original_pdf
-
-            time.sleep(0.5)  # Check every half second
-
-        # Process completed, check exit code
-        exit_code = process.exitcode
-        success = exit_code == 0
-
-        # Check if subsetting was successful
-        if (
-            success
-            and Path(temp_output).exists()
-            and Path(temp_output).stat().st_size > 0
-        ):
-            logger.info("Font subsetting completed successfully")
-            return pymupdf.open(temp_output)
-        else:
-            logger.warning(
-                f"Font subsetting failed with exit code {exit_code} or produced empty file"
-            )
-            return original_pdf
+        """Keep the original document usable if font subsetting fails."""
+        source = Path(translation_config.get_working_file_path(f"temp_subset_input_{tag}.pdf"))
+        target = Path(translation_config.get_working_file_path(f"temp_subset_output_{tag}.pdf"))
+        translation_config.raise_if_cancelled()
+        try:
+            target.unlink(missing_ok=True)
+            pdf.save(source)
+            if _run_pdf_worker(source, target, None, 60, translation_config):
+                # The caller closes the returned file before workspace cleanup.
+                return open_checked_pdf(target, len(pdf))
+        except (OSError, RuntimeError, ValueError) as error:
+            logger.warning("Font subsetting unavailable (%s)", type(error).__name__)
+        finally:
+            discard_temporary_pdf(source)
+        logger.warning("Using the original embedded fonts")
+        return pdf
 
     @staticmethod
     def save_pdf_with_timeout(
@@ -1303,134 +1258,41 @@ class PDFCreater:
         timeout: int = 120,
         tag: str = "",
     ) -> bool:
-        """Save a PDF document with a timeout for the clean=True operation.
-
-        Args:
-            pdf: The PDF document object
-            output_path: Path where to save the PDF
-            translation_config: Translation configuration
-            garbage: Garbage collection level (0, 1, 2, 3, 4)
-            deflate: Whether to deflate the PDF
-            clean: Whether to clean the PDF
-            deflate_fonts: Whether to deflate fonts
-            linear: Whether to linearize the PDF
-            timeout: Timeout in seconds (default: 2 minutes)
-
-        Returns:
-            True if saved with clean=True successfully, False if fallback to clean=False was used
-        """
-        # Create temporary file paths
-        temp_input = str(
-            translation_config.get_working_file_path(f"temp_save_input_{tag}.pdf")
-        )
-        temp_output = str(
-            translation_config.get_working_file_path(f"temp_save_output_{tag}.pdf")
-        )
-
-        # Save PDF to temporary file first
-        pdf.save(temp_input)
-
-        # Try to save with clean=True in a subprocess
-        process = Process(
-            target=_save_pdf_clean_process,
-            args=(
-                temp_input,
-                temp_output,
-                garbage,
-                deflate,
-                clean,
-                deflate_fonts,
-                linear,
-            ),
-        )
-        process.start()
-
-        # Wait for subprocess with timeout
-        start_time = time.time()
-
-        while process.is_alive():
-            if time.time() - start_time > timeout:
-                logger.warning(
-                    f"PDF save with clean={clean} timeout after {timeout} seconds, terminating subprocess"
-                )
-                process.terminate()
-                try:
-                    process.join(5)  # Give it 5 seconds to clean up
-                    if process.is_alive():
-                        logger.warning("Subprocess did not terminate, killing it")
-                        process.kill()
-                        process.terminate()
-                        process.kill()
-                        process.terminate()
-                        process.kill()
-                        process.terminate()
-                except Exception as e:
-                    logger.error(f"Error terminating PDF save process: {e}")
-
-                # Fallback to save without clean parameter
-                logger.info("Falling back to save with clean=False")
-                try:
-                    pdf.save(
-                        output_path,
-                        garbage=garbage,
-                        deflate=deflate,
-                        clean=False,
-                        deflate_fonts=deflate_fonts,
-                        linear=linear,
-                    )
-                    return False
-                except Exception as e:
-                    logger.error(f"Error in fallback save: {e}")
-                    # Last resort: basic save
-                    pdf.save(output_path)
-                    return False
-
-            time.sleep(0.5)  # Check every half second
-
-        # Process completed, check exit code
-        exit_code = process.exitcode
-        success = exit_code == 0
-
-        # Check if save was successful
-        if (
-            success
-            and Path(temp_output).exists()
-            and Path(temp_output).stat().st_size > 0
-        ):
-            logger.info(f"PDF save with clean={clean} completed successfully")
-            # Copy the successfully created file to the target path
+        """Publish only a verified PDF. A failed native save uses the uncleaned fallback."""
+        output = Path(output_path)
+        source = Path(translation_config.get_working_file_path(f"temp_save_input_{tag}.pdf"))
+        options = dict(garbage=garbage, deflate=deflate, clean=clean,
+                       deflate_fonts=deflate_fonts, linear=linear)
+        translation_config.raise_if_cancelled()
+        # Stage beside the destination so replacement stays atomic across volumes.
+        with NamedTemporaryFile(dir=output.parent, suffix=".pdf", delete=False) as temp:
+            target = Path(temp.name)
+        try:
+            saved = False
             try:
-                import shutil
-
-                shutil.copy2(temp_output, output_path)
-                return True
-            except Exception as e:
-                logger.error(f"Error copying saved PDF: {e}")
-                pdf.save(output_path)  # Fallback to direct save
-                return False
+                pdf.save(source)
+                if _run_pdf_worker(source, target, options, timeout, translation_config):
+                    with open_checked_pdf(target, len(pdf)):
+                        saved = True
+            except (OSError, RuntimeError, ValueError) as error:
+                logger.warning("PDF worker output unavailable (%s)", type(error).__name__)
             finally:
-                Path(temp_input).unlink()
-                Path(temp_output).unlink()
-        else:
-            logger.warning(
-                f"PDF save with clean={clean} failed with exit code {exit_code} or produced empty file"
-            )
-            # Fallback to save without clean parameter
-            try:
-                pdf.save(
-                    output_path,
-                    garbage=garbage,
-                    deflate=deflate,
-                    clean=False,
-                    deflate_fonts=deflate_fonts,
-                    linear=linear,
-                )
-            except Exception as e:
-                logger.error(f"Error in fallback save: {e}")
-                # Last resort: basic save
-                pdf.save(output_path)
-
-            return False
+                discard_temporary_pdf(source)
+            translation_config.raise_if_cancelled()
+            if not saved:
+                logger.warning("Falling back to PDF save without cleaning")
+                try:
+                    pdf.save(target, **{**options, "clean": False})
+                except Exception:
+                    translation_config.raise_if_cancelled()
+                    pdf.save(target)
+                with open_checked_pdf(target, len(pdf)):
+                    pass
+            translation_config.raise_if_cancelled()
+            target.replace(output)
+            return saved
+        finally:
+            discard_temporary_pdf(target)
 
     def restore_media_box(self, doc: pymupdf.Document, mediabox_data: dict) -> None:
         for xref, page_box_data in mediabox_data.items():

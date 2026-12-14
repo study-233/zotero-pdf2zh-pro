@@ -232,7 +232,19 @@ test("older servers still accept ordinary translation when optional features are
 });
 
 test("a malformed task list is rejected instead of clearing local tasks", async () => {
-    for (const payload of [{}, { tasks: null }, { tasks: "invalid" }]) {
+    for (const payload of [
+        null,
+        {},
+        { tasks: null },
+        { tasks: "invalid" },
+        { status: "error", tasks: [] },
+        { tasks: [null] },
+        { tasks: [{}] },
+        { tasks: [{ taskId: "id" }, { taskId: "id" }] },
+        { tasks: [], revision: -1 },
+        { tasks: [], scope: "unknown" },
+        { tasks: [], pagination: {} },
+    ]) {
         globalThis.fetch = async () => ({
             ok: true,
             json: async () => payload,
@@ -240,6 +252,28 @@ test("a malformed task list is rejected instead of clearing local tasks", async 
         await assert.rejects(
             ServerTaskClient.listTasks("http://localhost"),
             /任务列表格式/,
+        );
+    }
+});
+
+test("an incomplete page cannot masquerade as a full snapshot or delete untracked tasks", async () => {
+    const page = {
+        scope: "dashboard",
+        tasks: [],
+        visibleTaskIds: [],
+        missingTaskIds: [],
+        pagination: { nextCursor: "next", hasMore: true, totalHistory: 40 },
+    };
+    for (const payload of [
+        { tasks: [] },
+        { ...page, visibleTaskIds: ["absent"] },
+        { ...page, missingTaskIds: ["not-requested"] },
+        { ...page, pagination: { ...page.pagination, nextCursor: null } },
+    ]) {
+        globalThis.fetch = async () => new Response(JSON.stringify(payload));
+        await assert.rejects(
+            ServerTaskClient.listTasks("http://local", { tracked: ["one"] }),
+            /分页格式/,
         );
     }
 });

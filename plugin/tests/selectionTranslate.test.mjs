@@ -71,6 +71,7 @@ function fixture() {
         fallbacks = [];
     const state = {
         entries: [],
+        favoriteChecks: 0,
         noteWrites: [],
         autoDictionary: false,
         auxiliaryRespond: undefined,
@@ -81,6 +82,7 @@ function fixture() {
         selectionApiKey: "",
         model: true,
         profileReads: 0,
+        engineChecks: 0,
         contextReads: 0,
         contextText: "page context",
         dictionary: undefined,
@@ -108,7 +110,10 @@ function fixture() {
             Libraries: { get: () => ({ libraryType: "user" }) },
         },
         {
-            exists: async (p) => files.has(p),
+            exists: async (p) => {
+                state.favoriteChecks++;
+                return files.has(p);
+            },
             readUTF8: async (p) => files.get(p),
             makeDirectory: async () => {},
             writeUTF8: async (p, value) => {
@@ -121,7 +126,11 @@ function fixture() {
     );
     const exports = {};
     const imports = {
-        "./managedEngine": { ensureEngine: async () => {} },
+        "./managedEngine": {
+            ensureEngine: async () => {
+                state.engineChecks++;
+            },
+        },
         "../utils/locale": { getString: (key) => strings[key] || key },
         "./userNotice": noticeModules()("./userNotice"),
         "./profileStore": { loadProfiles: () => [] },
@@ -498,6 +507,18 @@ const memory = {
 };
 const last = (f) => f.cards.at(-1)?.updates.at(-1);
 
+test("selections without favorite controls do not load the favorites library", async () => {
+    const f = fixture();
+    f.state.respond = async () => memory;
+    f.select("A full sentence with many words.");
+    await f.advance();
+    assert.equal(f.cards[0].controls.onFavorite, undefined);
+    assert.equal(f.state.favoriteChecks, 0);
+    f.select("learning");
+    await f.advance();
+    assert.ok(f.state.favoriteChecks > 0);
+});
+
 test("favorite star toggles the current occurrence while preserving other papers and explicit snapshot updates", async () => {
     const f = fixture();
     f.state.dictionary = { text: "学习", origin: "词典" };
@@ -666,6 +687,63 @@ test("switching away from an unfinished translation aborts it and ignores its la
     card.controls.onMode("translate");
     await f.flush();
     assert.equal(f.requests.length, 2);
+    assert.equal(last(f).text, memory.translation);
+});
+
+test("late failed dictionary enrichment cannot replace a newer definition", async () => {
+    const f = fixture();
+    f.state.autoDictionary = true;
+    let finish;
+    f.state.respond = () => new Promise((resolve) => (finish = resolve));
+    f.select("bank");
+    await f.advance();
+    assert.equal(f.requests[0].body.mode, "dictionary");
+    f.state.dictionary = { text: "学习", origin: "词典" };
+    f.select("learning");
+    await f.advance();
+    assert.equal(f.requests[0].request.aborted, true);
+    finish({ ok: false, code: "selection_cancelled" });
+    await f.flush();
+    assert.equal(last(f).text, "学习");
+    assert.equal(f.cards.length, 1);
+});
+
+test("retry keeps the active translation tab and ignores repeated clicks from the old view", async () => {
+    const f = fixture();
+    f.state.dictionary = { text: "词典释义", origin: "词典" };
+    f.state.respond = async () => ({ ok: false, code: "provider_error" });
+    f.select("bank");
+    await f.advance();
+    const card = f.cards[0];
+    card.controls.onMode("translate");
+    await f.flush();
+    assert.equal(last(f).kind, "error");
+    const retry = card.learning.onRefresh;
+    const staleMode = card.controls.onMode;
+    f.state.respond = async () => memory;
+    retry();
+    retry();
+    await f.flush();
+    assert.equal(card.action, "translate");
+    assert.equal(last(f).text, memory.translation);
+    assert.equal(f.requests.length, 2);
+    staleMode("lookup");
+    await f.flush();
+    assert.equal(card.action, "translate");
+});
+
+test("pinned cards keep their own tab controls when returning to a paper", async () => {
+    const f = fixture();
+    f.state.dictionary = { text: "释义", origin: "词典" };
+    f.state.respond = async () => memory;
+    f.select("bank");
+    await f.advance();
+    const card = f.cards[0];
+    card.pinned = true;
+    f.notify("select", "tab", ["other"]);
+    f.notify("select", "tab", ["tab1"]);
+    card.controls.onMode("translate");
+    await f.flush();
     assert.equal(last(f).text, memory.translation);
 });
 
@@ -1033,6 +1111,63 @@ test("free failure retains folded paragraph reference and never falls back to pr
     assert.equal(last(f).reference.text, "已有译文");
     assert.equal(f.requests.length, 2);
     assert.equal(f.state.profileReads, 1);
+});
+
+test("a cache miss shares engine, capabilities and context only within the initial translation", async () => {
+    const f = fixture();
+    f.state.provider = "profile";
+    f.state.auxiliaryRespond = async ({ url }) => ({
+        ok: true,
+        data: url.endsWith("selection-capabilities")
+            ? { selectionLearning: true, selectionStream: true }
+            : { status: "miss" },
+    });
+    f.state.respond = async ({ url }) =>
+        url.endsWith("translation-lookup")
+            ? { matched: false }
+            : { translation: "生成结果", provider: "openai" };
+    const assertChecks = (count) => {
+        assert.equal(f.state.engineChecks, count);
+        assert.equal(f.state.contextReads, count);
+        assert.equal(
+            f.auxiliaryRequests.filter(({ url }) =>
+                url.endsWith("selection-capabilities"),
+            ).length,
+            count,
+        );
+    };
+    f.select("Initial selected sentence.");
+    await f.advance();
+    assert.equal(last(f).text, "生成结果");
+    assert.match(f.requests.at(-1).url, /translate-text\/stream$/);
+    assertChecks(1);
+    f.state.contextText = "new page context";
+    f.cards[0].learning.onRefresh();
+    await f.flush();
+    assertChecks(2);
+    assert.equal(f.requests.at(-1).body.context, "new page context");
+    f.select("Another selection from a different paragraph.");
+    await f.advance();
+    assertChecks(3);
+});
+
+test("a failed cache probe does not suppress a fresh capability check for generation", async () => {
+    const f = fixture();
+    f.state.provider = "profile";
+    let attempts = 0;
+    f.state.auxiliaryRespond = async () => {
+        if (++attempts === 1) throw new Error("temporary failure");
+        return { ok: true, data: { selectionStream: true } };
+    };
+    f.state.respond = async ({ url }) =>
+        url.endsWith("translation-lookup")
+            ? { matched: false }
+            : { translation: "恢复结果" };
+    f.select("A sentence after a temporary connection failure.");
+    await f.advance();
+    assert.equal(last(f).text, "恢复结果");
+    assert.equal(attempts, 2);
+    assert.match(f.requests.at(-1).url, /translate-text\/stream$/);
 });
 
 test("manual profile selection uses existing config; settings change cancels pending work", async () => {

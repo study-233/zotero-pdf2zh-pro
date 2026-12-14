@@ -112,6 +112,12 @@ UV_DEFAULT_INDEX=https://pypi.org/simple uv --directory server lock
 具体命令、预算、版本维护和基准晋升见[英译中测评与翻译回归](translation-benchmark.md)。
 普通 CI 只执行离线套件，真实模型调用需要显式 `--execute`。
 
+测量 PDF 全文翻译时，分别记录首次编译版面模型、新文档复用模型、原任务续译的耗时。
+在独立进程中使用同一份 PDF、输出模式和模型回复，核对请求数、失败段落、页数及逐页提取文本。
+离线模拟结果只反映本地处理开销。macOS 的 Core ML 编译缓存位于 BabelDOC 缓存下的
+`models/coreml/`，按模型内容、运行时、架构和系统版本隔离。测试冷启动时应指定独立的
+`PDF2ZH_BABELDOC_CACHE_DIR`，保留日常使用的模型和字体。
+
 ## Windows
 
 Windows 包包含 Rust + Slint Fluent 控制中心、故障恢复脚本、依赖校验清单和许可证。
@@ -269,7 +275,8 @@ Rust 单测复用 release 编译依赖，不再额外编译 debug 依赖。在�
 
 ### macOS Zotero 原生验收
 
-在可打开桌面窗口的 macOS 上，将 Zotero 安装到 `/Applications/Zotero.app`。
+在可打开桌面窗口的 macOS 上，验收脚本默认使用 `/Applications/Zotero.app`。
+若主程序有待安装的更新，可将 `ZOTERO_BIN` 指向独立应用副本中的 `Contents/MacOS/zotero` 可执行文件。三套验收都会使用该副本。
 准备 Python 3.12 或 3.13、项目要求的 Node.js、pnpm 和 uv。首次使用或锁文件更新后，在仓库根目录准备依赖。
 
 ```bash

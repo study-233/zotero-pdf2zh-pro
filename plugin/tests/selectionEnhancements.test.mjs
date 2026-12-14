@@ -341,14 +341,26 @@ test("favorites serialize writes, dedupe only identical sources, recover after r
     const create = () =>
         load("selectionFavorites", { "../../package.json": config }, globals);
     let api = create();
+    assert.equal(await api.findFavoriteId(favorite()), undefined);
+    const initial = favorite();
     await Promise.all([
-        api.saveFavorite(favorite()),
+        api.saveFavorite(initial),
         api.saveFavorite(favorite({ id: "duplicate" })),
         api.saveFavorite(favorite({ id: "paper2", attachmentKey: "IJKLMNOP" })),
     ]);
+    initial.word = "mutated";
+    assert.equal(
+        await api.findFavoriteId(favorite({ word: "Learning" })),
+        "first",
+    );
+    assert.equal(await api.findFavoriteId(initial), undefined);
     assert.equal((await api.listFavorites()).length, 2);
     api = create();
     assert.equal((await api.listFavorites()).length, 2);
+    assert.equal(
+        await api.findFavoriteId(favorite({ pageIndex: 8 })),
+        undefined,
+    );
     const imported = await api.importFavorites(
         JSON.stringify({
             version: 1,
@@ -359,16 +371,24 @@ test("favorites serialize writes, dedupe only identical sources, recover after r
         }),
     );
     assert.deepEqual(imported, { added: 1, conflicts: 1 });
+    assert.equal(await api.findFavoriteId(favorite({ pageIndex: 8 })), "new");
     assert.equal((await api.listFavorites())[0].meaning, "学习");
     fail = true;
     await assert.rejects(() =>
         api.saveFavorite(favorite({ id: "failed", pageIndex: 9 })),
     );
     assert.equal((await api.listFavorites()).length, 3);
+    assert.equal(
+        await api.findFavoriteId(favorite({ pageIndex: 9 })),
+        undefined,
+    );
     fail = false;
     await api.saveFavorite(favorite({ meaning: "updated" }), true);
     assert.equal((await api.listFavorites())[0].meaning, "updated");
-    await api.deleteFavorite("first");
+    const deletion = api.deleteFavorite("first");
+    const afterDeletion = api.findFavoriteId(favorite());
+    await deletion;
+    assert.equal(await afterDeletion, undefined);
     assert.equal((await api.listFavorites()).length, 2);
     const csv = await api.exportFavorites(true);
     assert.match(csv, /word,headword/);

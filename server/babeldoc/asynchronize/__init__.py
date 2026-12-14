@@ -1,5 +1,4 @@
 import asyncio
-import time
 
 
 class Args:
@@ -14,24 +13,26 @@ class AsyncCallback:
         self.finished = False
         self.loop = asyncio.get_event_loop()
 
+    def _deliver(self, event, terminal):
+        # Both the queue and the terminal flag belong to the event loop. A worker
+        # must never mark the stream finished before its last item is visible.
+        if not self.finished:
+            self.queue.put_nowait(event)
+            self.finished = terminal
+
     def step_callback(self, *args, **kwargs):
-        # Whenever a step is called, add to the queue but don't set finished to True, so __anext__ will continue
-        args = Args(args, kwargs)
-
-        # We have to use the threadsafe call so that it wakes up the event loop, in case it's sleeping:
-        # https://stackoverflow.com/a/49912853/2148718
-        self.loop.call_soon_threadsafe(self.queue.put_nowait, args)
-
-        # Add a small delay to release the GIL, ensuring the event loop has time to process messages
-        time.sleep(0.01)
+        self.loop.call_soon_threadsafe(self._deliver, Args(args, kwargs), False)
 
     def finished_callback(self, *args, **kwargs):
-        # Whenever a finished is called, add to the queue as with step, but also set finished to True, so __anext__
-        # will terminate after processing the remaining items
-        if self.finished:
-            return
-        self.step_callback(*args, **kwargs)
-        self.finished = True
+        self.loop.call_soon_threadsafe(self._deliver, Args(args, kwargs), True)
+
+    def worker_done(self, future):
+        """Wake consumers even if a worker exited before publishing a terminal event."""
+        if not self.finished:
+            error = asyncio.CancelledError() if future.cancelled() else future.exception()
+            if error is None:
+                error = RuntimeError("PDF worker exited without a translation result")
+            self._deliver(Args((), {"type": "error", "error": error}), True)
 
     def __await__(self):
         # Since this implements __anext__, this can return itself

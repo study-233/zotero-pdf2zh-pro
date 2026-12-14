@@ -82,6 +82,13 @@ def child_entry(payload, identity, cancel, gate, stack_request, telemetry, contr
     control_lock=threading.Lock()
     def send_control(kind,value):
         with control_lock: control.send((kind,identity,value))
+
+    def send_terminal(kind, value):
+        # The telemetry thread is best-effort and may exit with queued updates.
+        if final_metrics is not None:
+            send_control('metrics', final_metrics)
+        send_control(kind, value)
+
     def emit(kind, value):
         nonlocal dropped, progress_sequence, final_metrics
         if kind == "metrics":
@@ -124,14 +131,12 @@ def child_entry(payload, identity, cancel, gate, stack_request, telemetry, contr
             result=asyncio.run(translate_pdf_with_callbacks(payload,identity['taskId'],cancel_event=cancel,
                 evidence_identity=identity,
                 progress_callback=lambda e:emit('progress',e),metrics_callback=lambda m:emit('metrics',m)))
-        if final_metrics is not None:
-            send_control('metrics', final_metrics)
-        send_control('result',result)
+        send_terminal('result',result)
     except asyncio.CancelledError:
-        send_control('cancelled',None)
+        send_terminal('cancelled',None)
     except BaseException as exc:
         # Error message may contain document text or credentials. Send code + frames only.
-        send_control('error',{'errorType':type(exc).__name__, 'frames':exception_frames(exc)})
+        send_terminal('error',{'errorType':type(exc).__name__, 'frames':exception_frames(exc)})
     finally:
         stopped.set()
         telemetry.close()
@@ -207,12 +212,25 @@ def run_translation(payload, task_id, *, cancel_event, progress_callback, metric
             try: updates.put_nowait(item)
             except queue.Full: pass
     job=None; ready=False; terminal=None; cancellation_started=None; phase=None
-    latest_metrics={}
+    latest_metrics=None
     terminal_metrics=None
     started=time.monotonic(); last_progress=started; last_sample=0; last_snapshot=0; snapshots=0
     lease=None; cleanup_ok=False; child_ps=None
     startup_failed=False; last_sequence=0; last_stage=None; stage_started=started
     last_stage_progress=None
+
+    def publish_metrics(value, *, final=False):
+        nonlocal latest_metrics, terminal_metrics
+        # The control pipe may overtake older snapshots in the telemetry pipe.
+        # Once the final snapshot arrives, never publish a regression or replay.
+        if terminal_metrics is not None:
+            return
+        if final:
+            terminal_metrics = value
+        if latest_metrics != value:
+            latest_metrics = value
+            metrics_callback(value)
+
     def progress(value):
         nonlocal last_sequence, last_progress, last_stage, stage_started, last_stage_progress
         sequence = value.get("progressSequence", last_sequence + 1)
@@ -260,7 +278,7 @@ def run_translation(payload, task_id, *, cancel_event, progress_callback, metric
                     elif kind=='progress':
                         progress(value)
                     elif kind=='metrics':
-                        terminal_metrics=value; latest_metrics=value; metrics_callback(value)
+                        publish_metrics(value, final=True)
                     else: terminal=(kind,value)
             except queue.Empty: pass
             for _ in range(256):
@@ -270,12 +288,13 @@ def run_translation(payload, task_id, *, cancel_event, progress_callback, metric
                 if kind=='progress':
                     progress(value)
                 elif kind=='metrics':
-                    latest_metrics=value; metrics_callback(value)
+                    publish_metrics(value)
                 elif kind=='heartbeat': runtime_callback({'heartbeatAt':time.time(),**value})
                 elif kind=='stack':
                     store.record('stack',identity,frames=value)
                     if snapshot_events: snapshot_events[1].set()
                 elif kind=='log': store.record(value['event'],{**value['data'],**identity},frames=value.get('frames'))
+            now=time.monotonic()
             idle=now-last_progress
             if now-last_sample>=5:
                 last_sample=now
@@ -283,7 +302,7 @@ def run_translation(payload, task_id, *, cancel_event, progress_callback, metric
                 try: detail.update(cpuPercent=child_ps.cpu_percent(),rssBytes=child_ps.memory_info().rss,parentCpuPercent=owner.cpu_percent(),parentRssBytes=owner.memory_info().rss)
                 except psutil.Error: pass
                 runtime_callback(detail); store.record('resource_sample',{**identity,**detail})
-                request=latest_metrics.get('requests',{}); tokens=latest_metrics.get('tokens',{})
+                request=(latest_metrics or {}).get('requests',{}); tokens=(latest_metrics or {}).get('tokens',{})
                 store.record('request_summary',{**identity, **request, 'requests': request, 'tokens': tokens})
             if idle>=60 and snapshots<3 and (not last_snapshot or now-last_snapshot>=300):
                 stack.set(); last_snapshot=now; snapshots+=1; store.record('stall_snapshot',{**identity,'idleSeconds':idle})
@@ -310,7 +329,7 @@ def run_translation(payload, task_id, *, cancel_event, progress_callback, metric
                             kind,token,value=controls.get(timeout=.05)
                             if token != identity: continue
                             if kind=='progress': progress(value)
-                            elif kind=='metrics': terminal_metrics=value; metrics_callback(value)
+                            elif kind=='metrics': publish_metrics(value, final=True)
                             elif kind!='ready': terminal=(kind,value)
                         except queue.Empty: pass
                     break
@@ -323,7 +342,6 @@ def run_translation(payload, task_id, *, cancel_event, progress_callback, metric
             time.sleep(.025)
         process.join(timeout=.1)
         if terminal_metrics is not None:
-            metrics_callback(terminal_metrics)
             request = terminal_metrics.get('requests', {})
             store.record('request_summary', {**identity, **request, 'requests': request,
                                             'tokens': terminal_metrics.get('tokens', {})})

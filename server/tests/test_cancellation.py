@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 import threading
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, aclosing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -14,6 +14,48 @@ import babeldoc.format.pdf.high_level as high_level
 import pdf2zh_pro.pdf as service
 from babeldoc.format.pdf.translation_config import TranslationConfig
 from babeldoc.progress_monitor import ProgressMonitor
+from babeldoc.utils.priority_thread_pool_executor import PriorityThreadPoolExecutor
+
+
+class TranslationPoolTests(unittest.TestCase):
+    def test_shutdown_drains_priorities_in_order_and_is_repeatable(self):
+        started, release = threading.Event(), threading.Event()
+        order = []
+        pool = PriorityThreadPoolExecutor(max_workers=1)
+
+        def block():
+            started.set()
+            release.wait(3)
+
+        try:
+            pool.submit(block)
+            self.assertTrue(started.wait(2))
+            for name, priority in [("last", 9000), ("first", 1), ("second", 1)]:
+                pool.submit(order.append, name, priority=priority)
+            pool.shutdown(wait=False)
+        finally:
+            release.set()
+        pool.shutdown()
+        pool.shutdown()
+        self.assertEqual(order, ["first", "second", "last"])
+
+    def test_cancel_pending_leaves_running_worker_owned_until_exit(self):
+        entered, release = threading.Event(), threading.Event()
+        pool = PriorityThreadPoolExecutor(max_workers=1)
+        action = Mock()
+        try:
+            running = pool.submit(lambda: (entered.set(), release.wait(3)))
+            self.assertTrue(entered.wait(2))
+            pending = [pool.submit(action, priority=n) for n in range(100)]
+            pool.shutdown(wait=False, cancel_futures=True)
+            self.assertTrue(all(f.cancelled() for f in pending))
+            self.assertFalse(running.done())
+        finally:
+            release.set()
+            pool.shutdown()
+        action.assert_not_called()
+        self.assertTrue(running.done())
+        self.assertFalse(any(thread.is_alive() for thread in pool._threads))
 
 
 class ConfigCancellationTests(unittest.TestCase):
@@ -69,7 +111,7 @@ class ServiceCancellationTests(unittest.IsolatedAsyncioTestCase):
         self.patches = ExitStack()
         self.addCleanup(self.patches.close)
         self.patches.enter_context(patch.object(service, "_TEXT_CHECK_TRANSLATION_LOCK", self.lock))
-        self.patches.enter_context(patch.object(service.Path, "read_bytes", return_value=b"pdf"))
+        Path(self.payload["input_path"]).write_bytes(b"pdf")
         self.runtime = self.patches.enter_context(patch.object(service, "create_runtime_settings", return_value=object()))
         self.patches.enter_context(patch.object(service, "create_babeldoc_config", return_value=self.config))
         self.fonts = self.patches.enter_context(patch.object(service, "download_all_fonts_async", new_callable=AsyncMock))
@@ -81,6 +123,38 @@ class ServiceCancellationTests(unittest.IsolatedAsyncioTestCase):
         return asyncio.create_task(service.translate_pdf_with_callbacks(
             self.payload, "cancel-test", cancel_event=self.cancel_event, **kwargs,
         ))
+
+    async def test_progress_burst_delivers_one_terminal_event_and_ignores_late_updates(self):
+        callback = high_level.asynchronize.AsyncCallback()
+
+        def publish():
+            for number in range(100):
+                callback.step_callback(number=number)
+            callback.finished_callback(type="finish")
+            callback.step_callback(number=-1)
+            callback.finished_callback(type="error")
+
+        await asyncio.to_thread(publish)
+        rows = [row.kwargs async for row in callback]
+        self.assertEqual(rows, [{"number": n} for n in range(100)] + [{"type": "finish"}])
+
+    async def test_unreported_worker_exit_cannot_leave_progress_consumer_waiting(self):
+        for error in (RuntimeError("worker exited"), None):
+            with self.subTest(error=error), patch.object(
+                high_level, "get_translation_stage", return_value=[("translation", 1)]
+            ), patch.object(high_level, "do_translate", side_effect=error):
+                self.config.cancel_event.clear()
+                async with aclosing(high_level.async_translate(self.config)) as events:
+                    await asyncio.wait_for(anext(events), 1)  # stage summary
+                    failure = await asyncio.wait_for(anext(events), 1)
+                    self.assertEqual(failure["type"], "error")
+                    self.assertIsInstance(failure["error"], RuntimeError)
+
+    async def test_diagnostic_setup_failure_releases_translation_lock(self):
+        with patch("diagnostic_evidence.EvidenceLedger", side_effect=OSError("read-only")):
+            with self.assertRaises(OSError):
+                await asyncio.wait_for(self.start(), 1)
+        self.assertFalse(self.lock.locked())
 
     async def test_already_cancelled_skips_preparation(self):
         self.cancel_event.set()

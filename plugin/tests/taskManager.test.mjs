@@ -691,6 +691,25 @@ test("versions are compared per task, preserving out-of-order events for differe
     assert.equal(manager.tasks.get("two").revision, 2);
 });
 
+test("a versioned list accepts legacy rows without trusting a placeholder revision", async () => {
+    const { manager, client } = await fixture([local()]);
+    const legacy = { serverInstanceId: "" };
+    client.listTasks = async () =>
+        taskList(1, [versioned(0, { ...legacy, status: "failed" })]);
+    await manager.refreshTasks();
+    assert.equal(manager.getTasks()[0].status, "failed");
+    client.listTasks = async () =>
+        taskList(2, [versioned(0, { ...legacy, status: "queued" })]);
+    await manager.refreshTasks();
+    assert.equal(manager.getTasks()[0].status, "queued");
+    assert.equal(manager.getTasks()[0].itemID, 7);
+    client.listTasks = async () =>
+        taskList(3, [versioned(3, { serverInstanceId: "server-b" })]);
+    await manager.refreshTasks();
+    assert.equal(manager.getTasks()[0].status, "queued");
+    assert.equal(manager.syncState(serverUrl).watermark, 2);
+});
+
 test("a versioned list preserves a newer task and removes absent states covered by its watermark", async () => {
     const { manager, client } = await fixture();
     manager.openWindow();
@@ -815,6 +834,63 @@ test("events from a closed EventSource cannot mutate a replacement subscription"
     assert.equal(manager.getTasks().length, 0);
     sources[1].onmessage({ data: JSON.stringify(taskEvent(versioned(1))) });
     assert.equal(manager.getTasks()[0].revision, 1);
+});
+
+test("a damaged list or event cannot replace a valid local attachment binding", async () => {
+    const { manager, sources, client, writes } = await fixture([local()]);
+    manager.openWindow();
+    client.listTasks = async () =>
+        taskList(2, [
+            versioned(1, { status: "failed" }),
+            versioned(2, { taskId: "two", outputModes: null }),
+        ]);
+    await manager.refreshTasks();
+    for (const message of [
+        null,
+        { type: "unknown", serverInstanceId: "bad" },
+        taskEvent(versioned(3, { status: "bad" })),
+        taskEvent(versioned(4, { outputModes: ["invalid"] })),
+    ])
+        sources[0].onmessage({ data: JSON.stringify(message) });
+    assert.equal(writes.length, 0);
+    assert.equal(manager.tasks.size, 1);
+    assert.equal(manager.tasks.get("one").status, "running");
+    sources[0].onmessage({
+        data: JSON.stringify(taskEvent(versioned(1, { status: "failed" }))),
+    });
+    assert.equal(manager.tasks.get("one").status, "failed");
+    assert.equal(writes.at(-1)[0].itemID, 7);
+});
+
+test("a failed stream constructor is visible, retried on the watchdog and forgotten after close", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 0 });
+    const { manager, sources } = await fixture();
+    const Constructor = globalThis.EventSource;
+    let attempts = 0;
+    globalThis.EventSource = class {
+        constructor() {
+            attempts++;
+            throw new Error("offline");
+        }
+    };
+    manager.openWindow();
+    manager.ensureEventStreams();
+    assert.equal(attempts, 1);
+    assert.deepEqual(manager.getEventStreamState(), {
+        total: 1,
+        connected: 0,
+        hasErrors: true,
+    });
+    globalThis.EventSource = Constructor;
+    t.mock.timers.tick(30_000);
+    manager.ensureEventStreams();
+    assert.equal(sources.length, 1);
+    manager.stop();
+    assert.deepEqual(manager.getEventStreamState(), {
+        total: 0,
+        connected: 0,
+        hasErrors: false,
+    });
 });
 
 test("a late action response from an initially unknown old instance cannot retire a new one", async () => {
@@ -1047,6 +1123,37 @@ test("restart and refresh import available partial results without starting a re
     await manager.retryTask("one");
     assert.deepEqual(imports, ["one", "one"]);
     assert.equal(manager.getTasks()[0].status, "incomplete");
+});
+
+test("a stale import retry cannot turn into a paid repair", async () => {
+    const { manager, client, imports } = await fixture([
+        local({
+            status: "incomplete",
+            canDownloadResult: true,
+            resultFiles: { dual: "partial.pdf" },
+            importState: "failed",
+        }),
+    ]);
+    manager.loadLocalTasks();
+    let repairs = 0;
+    client.repairTask = async () => {
+        repairs++;
+    };
+    await manager.retryTask("one", true);
+    assert.deepEqual(imports, ["one"]);
+    for (const importState of ["pending", "importing"]) {
+        manager.updateLocalTask("one", { importState });
+        await manager.retryFailedTasks();
+    }
+    manager.updateLocalTask("one", { importState: "imported" });
+    await manager.retryTask("one", true);
+    assert.equal(repairs, 0);
+    await manager.retryFailedTasks();
+    assert.equal(
+        repairs,
+        1,
+        "an explicit batch retry can still repair an imported partial result",
+    );
 });
 
 test("partial result events retain capability but old servers never auto-import partials", async () => {
@@ -1357,6 +1464,143 @@ const pagedList = (revision, tasks, visible, options = {}) => ({
         limit: 30,
     },
     ...options,
+});
+
+test("one dashboard response saves one complete binding snapshot and notifies once", async () => {
+    const saved = Array.from({ length: 32 }, (_, i) =>
+        local({ taskId: String(i), itemID: i + 1 }),
+    );
+    const { manager, client, prefs, writes } = await fixture(saved);
+    const rows = saved
+        .slice(0, 30)
+        .map(({ taskId }) => versioned(1, { taskId, status: "failed" }));
+    const ids = rows.map((row) => row.taskId);
+    client.listTasks = async () =>
+        pagedList(1, rows, ids, { missingTaskIds: ["30", "31"] });
+    manager.loadLocalTasks();
+    manager.ensureEventStreams();
+    const original = prefs.get("extensions.test.taskBindings");
+    const observed = [];
+    manager.onTasksChanged(() =>
+        observed.push(manager.getVisibleTasks().map((task) => task.status)),
+    );
+    await manager.refreshTasks();
+    assert.equal(writes.length, 1);
+    assert.equal(prefs.get("extensions.test.taskBindingsBackup"), original);
+    assert.deepEqual(
+        writes[0].map((row) => row.taskId),
+        ids,
+    );
+    assert.deepEqual(observed, [Array(30).fill("failed")]);
+});
+
+test("progress events consider only the affected import and never sort the entire history", async () => {
+    const { manager, imports } = await fixture([
+        local({ taskId: "other", status: "completed" }),
+        local(),
+    ]);
+    manager.openWindow();
+    const getTasks = manager.getTasks.bind(manager);
+    let sorts = 0;
+    manager.getTasks = () => {
+        sorts++;
+        return getTasks();
+    };
+    manager.handleServerTaskEvent(serverUrl, taskEvent(versioned(1)));
+    assert.deepEqual(imports, []);
+    manager.handleServerTaskEvent(
+        serverUrl,
+        taskEvent(versioned(2, { status: "completed" })),
+    );
+    assert.deepEqual(imports, ["one"]);
+    assert.equal(sorts, 0);
+});
+
+test("progress-only events do not serialize unrelated saved tasks", async () => {
+    const { manager, writes } = await fixture([
+        local({
+            taskId: "history",
+            status: "completed",
+            importState: "imported",
+        }),
+        local(),
+    ]);
+    manager.openWindow();
+    manager.handleServerTaskEvent(serverUrl, taskEvent(versioned(1)));
+    const count = writes.length;
+    let reads = 0;
+    Object.defineProperty(manager.tasks.get("history"), "qualitySummary", {
+        get() {
+            reads++;
+            return undefined;
+        },
+    });
+    manager.handleServerTaskEvent(
+        serverUrl,
+        taskEvent(versioned(2, { overallProgress: 20 })),
+    );
+    assert.equal(reads, 0);
+    assert.equal(writes.length, count);
+    manager.handleServerTaskEvent(
+        serverUrl,
+        taskEvent(versioned(3, { status: "failed" })),
+    );
+    assert.equal(
+        writes.at(-1).find((task) => task.taskId === "one").status,
+        "failed",
+    );
+});
+
+test("interrupted import checkpoints resume once storage recovers without a restart", async () => {
+    const { manager, client } = await fixture([local()]);
+    const done = versioned(1, {
+        status: "completed",
+        outputModes: ["mono", "dual"],
+    });
+    client.listTasks = async () => taskList(1, [done]);
+    const set = globalThis.Zotero.Prefs.set;
+    let calls = 0;
+    manager.importer.importTaskOutputs = async (id) => {
+        calls++;
+        manager.updateLocalTask(id, { importState: "importing" });
+        if (calls === 1) {
+            globalThis.Zotero.Prefs.set = () => {
+                throw new Error("disk full");
+            };
+            manager.updateLocalTask(id, { importedOutputs: ["1:mono"] });
+            return;
+        }
+        assert.deepEqual(manager.tasks.get(id).importedOutputs, ["1:mono"]);
+        manager.updateLocalTask(id, { importState: "imported" });
+    };
+    await manager.refreshTasks();
+    assert.ok(manager.bindingNotice);
+    await manager.refreshTasks();
+    assert.equal(calls, 1);
+    globalThis.Zotero.Prefs.set = set;
+    await manager.refreshTasks();
+    assert.equal(calls, 2);
+    assert.equal(manager.tasks.get("one").importState, "imported");
+    assert.equal(manager.bindingNotice, undefined);
+});
+
+test("a storage recovery racing the importer's exit still leaves a resumable checkpoint", async () => {
+    const { manager } = await fixture([local({ status: "completed" })]);
+    manager.loadLocalTasks();
+    manager.importer.importTaskOutputs = async (id) => {
+        const set = globalThis.Zotero.Prefs.set;
+        globalThis.Zotero.Prefs.set = () => {
+            throw new Error("disk full");
+        };
+        manager.updateLocalTask(id, { importState: "importing" });
+        assert.ok(manager.bindingNotice);
+        globalThis.Zotero.Prefs.set = set;
+        await Promise.resolve();
+        manager.notifyTasksChanged();
+    };
+    await manager.importCompletedLocalTasks();
+    assert.equal(manager.bindingNotice, undefined);
+    assert.equal(manager.tasks.get("one").importState, "pending");
 });
 
 test("history paging keeps local bindings, active work and off-page pending imports", async () => {

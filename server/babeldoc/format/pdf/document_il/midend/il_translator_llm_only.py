@@ -6,6 +6,7 @@ import copy
 import json
 import logging
 import re
+from functools import lru_cache
 from pathlib import Path
 from string import Template
 
@@ -670,6 +671,49 @@ class ILTranslatorLLMOnly:
                 mp_id=self.mid,
             )
 
+    def _batch_request(self, rows, inputs, tokens, title, recent_title, call_context):
+        prompt = self._build_llm_prompt(
+            json_input_str=json.dumps(rows, ensure_ascii=False, indent=2),
+            title_paragraph=title,
+            local_title_paragraph=recent_title,
+            batch_text_for_glossary_matching="\n".join(row["input"] for row in rows),
+        )
+        paragraphs = [item[2] for item in inputs]
+        sources = [item[0] for item in inputs]
+        recovery = getattr(self.translation_config, "recovery", None)
+
+        # Cache admission, the provider and the renderer inspect the same response.
+        # Retain just the most recent validation for this specific batch.
+        @lru_cache(maxsize=1)
+        def inspect_output(value):
+            result = inspect_batch(value, sources, self.translate_engine.lang_out,
+                                   not self.translation_config.disable_same_text_fallback)
+            for index, output in list(result.valid_outputs.items()):
+                try:
+                    self.il_translator.validate_paragraph_output(inputs[index][1], output)
+                except InvalidTranslation as error:
+                    result.invalid_outputs[index] = str(error)
+                    del result.valid_outputs[index]
+            return result
+
+        params = {
+            "paragraph_token_count": tokens,
+            "metric_kind": "translation",
+            "batch_size": len(inputs),
+            "paragraph_ids": [p.debug_id for p in paragraphs],
+            "diagnostic_paragraph_refs": [recovery.diagnostic_ref(p) for p in paragraphs] if recovery else [],
+            "metric_call_context": call_context,
+            "check_cancelled": self.translation_config.raise_if_cancelled,
+            "request_json_mode": True,
+            "defer_cache_write": True,
+            "validate_output": inspect_output,
+            "cache_output_if": lambda value: inspect_output(value).complete,
+            "on_attempt": lambda: recovery.attempt(paragraphs, prompt) if recovery else None,
+        }
+        if getattr(self.translate_engine, "limits_each_attempt", False):
+            params["request_budget"] = self.il_translator.request_budget(paragraphs)
+        return prompt, params
+
     def translate_paragraph(
         self,
         batch_paragraph: BatchParagraph,
@@ -710,6 +754,7 @@ class ILTranslatorLLMOnly:
                     translate_input = self.il_translator.accepted_input(paragraph)
                     text = restored.source
                     restored_indices.add(len(inputs))
+                    completed_indices.add(len(inputs))
 
                 tracker.record_multi_paragraph_id(mp_id)
 
@@ -750,54 +795,10 @@ class ILTranslatorLLMOnly:
                     obj["formula_placeholders_hint"] = placeholders_hint
                 json_format_input.append(obj)
 
-            json_format_input_str = json.dumps(
-                json_format_input, ensure_ascii=False, indent=2
+            final_input, cache_params = self._batch_request(
+                json_format_input, inputs, paragraph_token_count, title_paragraph,
+                local_title_paragraph, call_context,
             )
-
-            batch_text_for_glossary_matching = "\n".join(
-                item.get("input", "") for item in json_format_input
-            )
-
-            final_input = self._build_llm_prompt(
-                json_input_str=json_format_input_str,
-                title_paragraph=title_paragraph,
-                local_title_paragraph=local_title_paragraph,
-                batch_text_for_glossary_matching=batch_text_for_glossary_matching,
-            )
-
-            for llm_translate_tracker in llm_translate_trackers:
-                llm_translate_tracker.set_input(final_input)
-
-            def inspect_output(value):
-                result = inspect_batch(value, [item[0] for item in inputs],
-                    self.translate_engine.lang_out, not self.translation_config.disable_same_text_fallback)
-                for index, output in list(result.valid_outputs.items()):
-                    try:
-                        self.il_translator.validate_paragraph_output(inputs[index][1], output)
-                    except InvalidTranslation as error:
-                        result.invalid_outputs[index] = str(error)
-                        del result.valid_outputs[index]
-                return result
-
-            cache_params = {
-                    "paragraph_token_count": paragraph_token_count,
-                    "metric_kind": "translation",
-                    "batch_size": len(inputs),
-                    "paragraph_ids": [item[2].debug_id for item in inputs],
-                    "diagnostic_paragraph_refs": [self.translation_config.recovery.diagnostic_ref(item[2]) for item in inputs]
-                        if getattr(self.translation_config, 'recovery', None) is not None else [],
-                    "metric_call_context": call_context,
-                    "check_cancelled": self.translation_config.raise_if_cancelled,
-                    "request_json_mode": True,
-                    "defer_cache_write": True,
-                    "validate_output": inspect_output,
-                    "cache_output_if": lambda value: inspect_output(value).complete,
-                    "on_attempt": lambda: self.translation_config.recovery.attempt(
-                        [item[2] for item in inputs], final_input
-                    ) if getattr(self.translation_config, "recovery", None) is not None else None,
-                }
-            if getattr(self.translate_engine, "limits_each_attempt", False):
-                cache_params["request_budget"] = self.il_translator.request_budget([item[2] for item in inputs])
             finalizer = il_translator.BatchFinalizer(
                 self.translate_engine, final_input, [item[2] for item in inputs],
                 [item[0] for item in inputs], cache_params,
@@ -805,44 +806,53 @@ class ILTranslatorLLMOnly:
             self.il_translator.register_cache_finalizer(finalizer)
             for index in restored_indices:
                 finalizer.record(index, self.il_translator.accepted_output(inputs[index][2]))
-                completed_indices.add(index)
-            if restored_indices:
-                # Rebuild the original full batch cache key while requesting only missing units.
-                for index, item in enumerate(inputs):
-                    if index in restored_indices:
-                        continue
-                    future = self.submit_translation(
-                        executor,
-                        self.il_translator.translate_paragraph,
-                        item[2], batch_paragraph.pages[should_translate_paragraph[index]],
-                        pbar, item[3], page_font_map, xobj_font_map,
-                        priority=1048576 - self.calc_token_count(item[0]),
-                        paragraph_token_count=self.calc_token_count(item[0]),
-                        title_paragraph=title_paragraph, local_title_paragraph=local_title_paragraph,
-                    )
-                    fallback_indices.add(index)
-                    finalizer.add_future(index, future)
+            # Validate and commit the original full batch after review, but never
+            # charge or retranslate rows already recovered from this document.
+            pending = [i for i in range(len(inputs)) if i not in restored_indices]
+            if not pending:
                 return
+            if restored_indices and len(pending) == 1:
+                index = pending[0]
+                item = inputs[index]
+                tokens = self.calc_token_count(item[0])
+                future = self.submit_translation(
+                    executor, self.il_translator.translate_paragraph,
+                    item[2], batch_paragraph.pages[should_translate_paragraph[index]],
+                    pbar, item[3], page_font_map, xobj_font_map,
+                    priority=1048576 - tokens, paragraph_token_count=tokens,
+                    title_paragraph=title_paragraph, local_title_paragraph=local_title_paragraph,
+                )
+                fallback_indices.add(index)
+                finalizer.add_future(index, future)
+                return
+            if restored_indices:
+                # Give the model contiguous IDs, then map its output back to the
+                # original row numbers for progress, repairs and the cache.
+                rows = [{**json_format_input[i], "id": j} for j, i in enumerate(pending)]
+                final_input, cache_params = self._batch_request(
+                    rows, [inputs[i] for i in pending],
+                    sum(self.calc_token_count(inputs[i][0]) for i in pending),
+                    title_paragraph, local_title_paragraph, call_context,
+                )
+            for index in pending:
+                llm_translate_trackers[index].set_input(final_input)
             llm_output = self.translate_engine.llm_translate(
                 final_input, rate_limit_params=cache_params,
             )
-            for llm_translate_tracker in llm_translate_trackers:
-                llm_translate_tracker.set_output(llm_output)
-            llm_output = llm_output.strip()
-
-            llm_output = self._clean_json_output(llm_output)
-
-            translation_results = inspect_output(llm_output)
+            for index in pending:
+                llm_translate_trackers[index].set_output(llm_output)
+            translation_results = cache_params["validate_output"](self._clean_json_output(llm_output))
 
             # Commit every valid row before scheduling repair requests so a
             # cancellation during repair cannot discard the batch's good work.
-            for id_ in [*translation_results.valid_outputs, *translation_results.invalid_outputs]:
+            for row_id in [*translation_results.valid_outputs, *translation_results.invalid_outputs]:
+                id_ = pending[row_id]
                 should_fallback = True
                 try:
                     self.translation_config.raise_if_cancelled()
-                    if id_ in translation_results.invalid_outputs:
-                        raise InvalidTranslation(translation_results.invalid_outputs[id_])
-                    output = translation_results.valid_outputs[id_]
+                    if row_id in translation_results.invalid_outputs:
+                        raise InvalidTranslation(translation_results.invalid_outputs[row_id])
+                    output = translation_results.valid_outputs[row_id]
 
                     # Clean up any excessive punctuation in the translated text
                     translated_text = re.sub(r"[. 。…，]{20,}", ".", output)

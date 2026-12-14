@@ -287,6 +287,31 @@ class TaskSyncTests(unittest.TestCase):
         self.assertEqual(revisions, sorted(set(revisions)))
         self.assertEqual(revisions[-1], self.manager.list_tasks_snapshot()["revision"])
 
+    def test_state_diagnostic_and_stream_share_one_revision_and_isolate_metrics(self):
+        with patch.object(self.manager, "_start_worker_locked"):
+            self.create("first")
+        record = self.manager._tasks["first"]
+        subscription = self.manager.subscribe()
+        self.addCleanup(self.manager.unsubscribe, subscription)
+        with patch.object(record, "to_dict", wraps=record.to_dict) as serialize:
+            self.manager._handle_progress_event("first", {
+                "type": "progress_start", "stage": "Translate Paragraphs", "stage_total": 3,
+            })
+            serialize.assert_called_once_with()
+        event = self.manager.next_subscription_event(subscription, timeout=0)
+        diagnostic = self.manager.diagnostics.memory[-1]
+        self.assertEqual(diagnostic["event"], "task_state")
+        self.assertEqual(diagnostic["revision"], event["revision"])
+        self.assertEqual(diagnostic["serverInstanceId"], event["serverInstanceId"])
+        self.assertNotIn("metrics", diagnostic)
+        self.assertNotIn("failedParagraphs", diagnostic)
+        snapshot = self.manager.get_task("first")
+        self.assertIn("Queue Wait", snapshot["metrics"]["stageDurations"])
+        self.assertNotIn("Queue Wait", record.metrics["stageDurations"])
+        snapshot["metrics"]["requests"]["active"] = 99
+        self.assertEqual(record.metrics["requests"]["active"], 0)
+        self.assertEqual(event["task"]["metrics"]["requests"]["active"], 0)
+
     def test_restart_has_a_new_instance_and_does_not_run_interrupted_work(self):
         path = self.root / "tasks.json"
         first = TaskManager(path)

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { URL } from "node:url";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { JSDOM } from "jsdom";
 import { taskWindowMessage } from "./helpers/taskWindowLocale.mjs";
 
@@ -22,7 +23,7 @@ const task = (changes = {}) => ({
     ...changes,
 });
 
-async function fixture(locale, tasks = []) {
+async function fixture(locale, tasks = [], overrides = {}) {
     let changed;
     const calls = [];
     const api = {
@@ -38,6 +39,7 @@ async function fixture(locale, tasks = []) {
         refreshTasks: async () => {},
         retryFailedTasks: async () => calls.push("retry-page"),
         clearFailedTasks: async () => calls.push("clear-failed"),
+        ...overrides,
     };
     const dom = new JSDOM(markup, {
         contentType: "application/xhtml+xml",
@@ -55,6 +57,140 @@ async function fixture(locale, tasks = []) {
     await new Promise((resolve) => dom.window.requestAnimationFrame(resolve));
     return { dom, document: dom.window.document, calls, update: changed };
 }
+
+test("rapid updates read the latest tasks once per frame", async () => {
+    const { dom, document, update } = await fixture("en-US", [task()]);
+    try {
+        let reads = 0;
+        dom.window.arguments[0].getTasks = () => {
+            reads++;
+            return [task({ fileName: "latest.pdf" })];
+        };
+        for (let i = 0; i < 20; i++) update();
+        await new Promise((resolve) =>
+            dom.window.requestAnimationFrame(resolve),
+        );
+        assert.equal(reads, 1);
+        assert.equal(document.querySelector(".name").textContent, "latest.pdf");
+    } finally {
+        dom.window.close();
+    }
+});
+
+test("a failed resume can be retried when the refreshed task is unchanged", async () => {
+    const { dom, document } = await fixture(
+        "en-US",
+        [task({ status: "paused", canResume: true })],
+        {
+            resumeTask: async () => {
+                throw new Error("offline");
+            },
+        },
+    );
+    try {
+        const button = document.querySelector(
+            ".footer-actions .button.primary",
+        );
+        assert.equal(button.hidden, false);
+        button.click();
+        assert.equal(button.disabled, true);
+        await new Promise((resolve) =>
+            dom.window.requestAnimationFrame(() =>
+                dom.window.requestAnimationFrame(resolve),
+            ),
+        );
+        assert.equal(button.disabled, false);
+    } finally {
+        dom.window.close();
+    }
+});
+
+test("retry import locks out batch repair and retires the old button before the next frame", async () => {
+    const rows = [
+        task({
+            status: "incomplete",
+            importState: "failed",
+            canDownloadResult: true,
+            resultFiles: { dual: "a.pdf" },
+        }),
+    ];
+    let release;
+    const pending = new Promise((resolve) => {
+        release = resolve;
+    });
+    const attempts = [];
+    const { dom, document, calls, update } = await fixture("en-US", rows, {
+        async retryTask(id, importOnly) {
+            attempts.push([id, importOnly]);
+            await pending;
+            rows[0] = { ...rows[0], importState: "imported" };
+        },
+    });
+    try {
+        const button = [
+            ...document.querySelectorAll(".footer-actions button"),
+        ].find((node) => node.textContent === "Retry import");
+        button.click();
+        update();
+        await new Promise((resolve) =>
+            dom.window.requestAnimationFrame(resolve),
+        );
+        document.getElementById("retry-all-failed-btn").click();
+        assert.deepEqual(calls, []);
+        // Let the action settle while the next frame is still pending.
+        dom.window.requestAnimationFrame = () => 1;
+        release();
+        await setImmediate();
+        button.click();
+        assert.deepEqual(attempts, [["preview", true]]);
+        assert.ok(button.hidden);
+    } finally {
+        release();
+        dom.window.close();
+    }
+});
+
+test("a progress update cannot re-enable a pending bulk retry or allow conflicting cleanup", async () => {
+    let release;
+    const pending = new Promise((resolve) => {
+        release = resolve;
+    });
+    const { dom, document, update, calls } = await fixture(
+        "en-US",
+        [task({ status: "failed" })],
+        {
+            retryFailedTasks() {
+                calls.push("retry");
+                return pending;
+            },
+        },
+    );
+    try {
+        const retry = document.getElementById("retry-all-failed-btn");
+        const clear = document.getElementById("clear-failed-btn");
+        retry.click();
+        update();
+        await new Promise((resolve) =>
+            dom.window.requestAnimationFrame(resolve),
+        );
+        retry.click();
+        clear.click();
+        assert.deepEqual(calls, ["retry"]);
+        assert.equal(retry.disabled, true);
+        assert.equal(clear.disabled, true);
+        release();
+        await new Promise((resolve) =>
+            dom.window.requestAnimationFrame(() =>
+                dom.window.requestAnimationFrame(resolve),
+            ),
+        );
+        assert.equal(retry.disabled, false);
+        assert.equal(clear.disabled, false);
+    } finally {
+        release();
+        dom.window.close();
+    }
+});
 
 for (const locale of ["zh-CN", "en-US"]) {
     test(`${locale}: real XHTML renders concise localized copy and preserves operation scope`, async () => {
@@ -87,6 +223,9 @@ for (const locale of ["zh-CN", "en-US"]) {
                     /[\p{Script=Han}]/u,
                 );
             document.getElementById("retry-all-failed-btn").click();
+            await new Promise((resolve) =>
+                dom.window.requestAnimationFrame(resolve),
+            );
             document.getElementById("clear-failed-btn").click();
             await new Promise((resolve) => dom.window.setTimeout(resolve, 40));
             assert.deepEqual(calls, ["retry-page", "clear-failed"]);

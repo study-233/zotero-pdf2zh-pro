@@ -155,6 +155,9 @@ class EvidenceLedger:
             if metadata and (metadata.get('taskId') != self.task_id or metadata.get('version') != '1'):
                 raise ValueError('invalid_evidence_store')
             connection.execute('CREATE TABLE IF NOT EXISTS records (kind TEXT, id TEXT, execution_id TEXT, payload TEXT, bytes INTEGER, priority INTEGER, sequence INTEGER, PRIMARY KEY(kind,id,execution_id))')
+            # Limit eviction work on long documents once the evidence budget fills.
+            connection.execute("CREATE INDEX IF NOT EXISTS records_eviction ON records(priority,sequence) WHERE kind!='execution'")
+            connection.execute("CREATE INDEX IF NOT EXISTS records_executions ON records(sequence DESC) WHERE kind='execution'")
             with connection:
                 for key, value in {'taskId': self.task_id, 'version': '1'}.items():
                     connection.execute('INSERT OR IGNORE INTO metadata VALUES (?,?)', (key, value))

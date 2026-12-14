@@ -18,17 +18,21 @@ class SelectionCache:
             db.execute('''CREATE TABLE IF NOT EXISTS selection_results (
                 key TEXT PRIMARY KEY, kind TEXT NOT NULL, result TEXT NOT NULL,
                 accessed REAL NOT NULL, created REAL NOT NULL)''')
-            db.execute('CREATE INDEX IF NOT EXISTS selection_lru ON selection_results(kind, accessed)')
+            # All transient modes share a single limit. Keep the eviction order
+            # in the index so each insert skips sorting the entire cache.
+            db.execute('''CREATE INDEX IF NOT EXISTS selection_translation_lru
+                ON selection_results(accessed DESC, key) WHERE kind != 'dictionary' ''')
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=5)
 
     def get(self, key):
         with closing(self.connect()) as db, db:
-            row = db.execute('SELECT result FROM selection_results WHERE key=?', (key,)).fetchone()
+            row = db.execute('SELECT result, kind FROM selection_results WHERE key=?', (key,)).fetchone()
             if row is None:
                 return None
-            db.execute('UPDATE selection_results SET accessed=? WHERE key=?', (time.time(), key))
+            if row[1] != 'dictionary':
+                db.execute('UPDATE selection_results SET accessed=? WHERE key=?', (time.time(), key))
             return json.loads(row[0])
 
     def put(self, key, kind, result):
@@ -38,9 +42,10 @@ class SelectionCache:
                 ON CONFLICT(key) DO UPDATE SET kind=excluded.kind, result=excluded.result,
                 accessed=excluded.accessed, created=excluded.created''',
                 (key, kind, json.dumps(result, ensure_ascii=False), now, now))
-            db.execute('''DELETE FROM selection_results WHERE key IN (
-                SELECT key FROM selection_results WHERE kind != 'dictionary'
-                ORDER BY accessed DESC, key LIMIT -1 OFFSET ?)''', (self.MAX_ROWS,))
+            if kind != 'dictionary':
+                db.execute('''DELETE FROM selection_results WHERE key IN (
+                    SELECT key FROM selection_results WHERE kind != 'dictionary'
+                    ORDER BY accessed DESC, key LIMIT -1 OFFSET ?)''', (self.MAX_ROWS,))
 
     def clear_translations(self):
         with closing(self.connect()) as db, db:

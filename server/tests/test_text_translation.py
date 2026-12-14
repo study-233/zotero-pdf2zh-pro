@@ -2,6 +2,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -33,8 +34,10 @@ class TextTests(unittest.TestCase):
         self.memory.upsert('paper', [{'page': 1, 'paragraphId': 'p', 'source': 'The distributions align with expectations.',
                                      'translation': '这些分布符合预期。', 'status': 'succeeded'}])
         data = {**self.data, 'text': 'distributions', 'memoryPolicy': 'exact', 'selectionProvider': 'profile'}
-        with patch.object(self.service, '_generate', return_value={'translation': '分布', 'provider': 'openai'}) as generate:
+        with patch.object(self.service, '_generate', return_value={'translation': '分布', 'provider': 'openai'}) as generate, \
+             patch.object(self.memory, 'lookup', wraps=self.memory.lookup) as lookup:
             result = self.service.translate(data, self.memory)
+            self.assertTrue(lookup.call_args.kwargs['exact_only'])
             self.assertEqual(result['translation'], '分布')
             self.assertNotEqual(result['provider'], 'translation-memory')
             self.service.translate(data, self.memory)
@@ -100,6 +103,28 @@ class TextTests(unittest.TestCase):
                 self.service.translate({**self.data, 'text': 'third'}, self.memory)
             self.assertEqual(generate.call_count, 2)
             release.set()
+
+    def test_non_cancellable_request_never_joins_a_cancellable_turn(self):
+        entered, release = threading.Event(), threading.Event()
+        data = {**self.data, 'service': 'codex'}
+        request_id = 'request_1234567890abcdef'
+
+        def generate(*args, cancel_event=None):
+            if cancel_event is not None:
+                entered.set()
+                release.wait(2)
+            return {'translation': '普通译文'}
+
+        with patch.object(self.service, '_generate', side_effect=generate), ThreadPoolExecutor(1) as pool:
+            cancellable = pool.submit(self.service.translate, {**data, 'requestId': request_id}, self.memory)
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(self.service.translate(data, self.memory)['translation'], '普通译文')
+                self.assertTrue(self.service.cancel(request_id)['cancelled'])
+            finally:
+                release.set()
+            with self.assertRaisesRegex(TextTranslationError, 'selection_cancelled'):
+                cancellable.result(2)
 
     def test_http_success_and_errors(self):
         with patch.object(server, 'TEXT_TRANSLATOR', self.service), patch.object(server, 'TRANSLATES_DIR', Path(self.temp.name)):

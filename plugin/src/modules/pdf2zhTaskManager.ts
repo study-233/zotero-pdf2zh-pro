@@ -52,7 +52,7 @@ type TaskDialogArgs = {
     refreshTasks: () => Promise<void>;
     cancelTask: (taskId: string) => Promise<void>;
     exportDiagnostics: (taskId: string) => Promise<void>;
-    retryTask: (taskId: string) => Promise<void>;
+    retryTask: (taskId: string, importOnly?: boolean) => Promise<void>;
     repairTask: (taskId: string) => Promise<void>;
     reloginChatGPT: (taskId: string) => void;
     retryFailedTasks: () => Promise<void>;
@@ -108,12 +108,12 @@ export class PDF2zhTaskManager {
 
     private static tasks = new Map<string, PluginTask>();
     private static localTasksLoaded = false;
-    private static savedBindings = "";
+    private static bindingsDirty = false;
     private static bindingRaw: unknown;
     private static bindingBlocked = false;
     private static bindingNotice: UserNotice | undefined;
-    private static changeSequence = 0;
-    private static taskChanges = new Map<string, number>();
+    // Only unversioned or in-flight list responses need this short-lived guard.
+    private static deletedDuringQuery?: Set<string>;
     private static serverSync = new Map<string, ServerSyncState>();
     private static historyPage = 0;
     private static paging = false;
@@ -130,7 +130,7 @@ export class PDF2zhTaskManager {
     >();
 
     static getVisibleTasks(): PluginTask[] {
-        return this.getTasks().filter((task) => {
+        return this.sortedTasks((task) => {
             const page = this.pages.get(task.serverUrl);
             return (
                 !page ||
@@ -217,12 +217,53 @@ export class PDF2zhTaskManager {
             for (const task of tasks) {
                 if (task.importState === "importing")
                     task.importState = "pending";
-                this.tasks.set(task.taskId, this.normalizeImportState(task));
+                this.storeTask(task);
             }
         } catch (error) {
             this.blockBindings();
             ztoolkit.log("读取任务附件关联失败", error);
         }
+    }
+
+    private static validRecord(task: ServerTaskSnapshot): boolean {
+        return (
+            typeof task?.taskId === "string" &&
+            !!task.taskId &&
+            [
+                "queued",
+                "paused",
+                "running",
+                "cancelling",
+                "cancelled",
+                "failed",
+                "completed",
+                "incomplete",
+            ].includes(task.status) &&
+            Array.isArray(task.outputModes) &&
+            task.outputModes.every((mode) => mode === "mono" || mode === "dual")
+        );
+    }
+
+    private static validSnapshot(
+        task: ServerTaskSnapshot,
+        instanceId?: string,
+    ): boolean {
+        return (
+            this.validRecord(task) &&
+            (task.serverInstanceId === undefined ||
+                (typeof task.serverInstanceId === "string" &&
+                    (!task.serverInstanceId ||
+                        !instanceId ||
+                        task.serverInstanceId === instanceId))) &&
+            typeof task.createdAt === "string" &&
+            typeof task.updatedAt === "string" &&
+            (task.revision === undefined ||
+                (Number.isSafeInteger(task.revision) && task.revision >= 0)) &&
+            (task.status !== "incomplete" ||
+                !task.canDownloadResult ||
+                (task.resultFiles != null &&
+                    typeof task.resultFiles === "object"))
+        );
     }
 
     private static parseBindings(raw: unknown): PluginTask[] {
@@ -234,10 +275,7 @@ export class PDF2zhTaskManager {
             !Array.isArray(tasks) ||
             tasks.some((task) => {
                 if (
-                    !task ||
-                    typeof task !== "object" ||
-                    typeof task.taskId !== "string" ||
-                    !task.taskId ||
+                    !this.validRecord(task) ||
                     ids.has(task.taskId) ||
                     !Number.isSafeInteger(task.itemID) ||
                     task.itemID <= 0 ||
@@ -245,27 +283,12 @@ export class PDF2zhTaskManager {
                     !task.serverUrl ||
                     task.source !== "local" ||
                     ![
-                        "queued",
-                        "paused",
-                        "running",
-                        "cancelling",
-                        "cancelled",
-                        "failed",
-                        "completed",
-                        "incomplete",
-                    ].includes(task.status) ||
-                    ![
                         "pending",
                         "importing",
                         "imported",
                         "failed",
                         "none",
                     ].includes(task.importState) ||
-                    !Array.isArray(task.outputModes) ||
-                    task.outputModes.some(
-                        (mode: unknown) =>
-                            !["mono", "dual"].includes(mode as string),
-                    ) ||
                     (task.importedOutputs !== undefined &&
                         (!Array.isArray(task.importedOutputs) ||
                             task.importedOutputs.some(
@@ -309,6 +332,47 @@ export class PDF2zhTaskManager {
             );
     }
 
+    // Compare durable fields only on the changed row. Progress ticks should not
+    // serialize the entire history, but import checkpoints must be saved immediately.
+    private static bindingSignature(task?: PluginTask): string | undefined {
+        if (task?.source !== "local" || !task.itemID) return undefined;
+        return JSON.stringify([
+            task.taskId,
+            task.itemID,
+            task.sourceLang,
+            task.targetLang,
+            task.model,
+            task.requestedConfiguration,
+            task.effectiveConfiguration,
+            task.serverUrl,
+            task.attempt,
+            task.importState,
+            task.importedOutputs,
+            task.qualitySummary,
+            task.canDownloadResult,
+            task.status,
+            task.recoveryState,
+            task.timing?.finishedAt,
+            task.resultFiles,
+            task.translationSummary,
+            task.translationMemorySync,
+            task.outputModes,
+            task.fileName,
+            task.trialPages,
+            task.importError,
+        ]);
+    }
+
+    private static storeTask(task: PluginTask): void {
+        const next = this.normalizeImportState(task);
+        if (!this.bindingsDirty) {
+            this.bindingsDirty =
+                this.bindingSignature(this.tasks.get(task.taskId)) !==
+                this.bindingSignature(next);
+        }
+        this.tasks.set(task.taskId, next);
+    }
+
     private static saveLocalTasks(): void {
         if (!this.localTasksLoaded || this.bindingBlocked) return;
         const prefKey = `${config.prefsPrefix}.taskBindings`;
@@ -321,33 +385,10 @@ export class PDF2zhTaskManager {
             this.blockBindings();
             return;
         }
+        if (!this.bindingsDirty) return;
         const tasks = [...this.tasks.values()].filter(
             (task) => task.source === "local" && task.itemID,
         );
-        const signature = JSON.stringify(
-            tasks.map((task) => [
-                task.taskId,
-                task.itemID,
-                task.sourceLang,
-                task.targetLang,
-                task.model,
-                task.requestedConfiguration,
-                task.effectiveConfiguration,
-                task.serverUrl,
-                task.attempt,
-                task.importState,
-                task.importedOutputs,
-                task.qualitySummary,
-                task.canDownloadResult,
-                task.status,
-                task.recoveryState,
-                task.timing?.finishedAt,
-                task.resultFiles,
-                task.translationSummary,
-                task.translationMemorySync,
-            ]),
-        );
-        if (signature === this.savedBindings) return;
         try {
             // Retain the last known-good snapshot. Never replace it with an
             // unreadable primary or automatically replay stale associations.
@@ -360,7 +401,7 @@ export class PDF2zhTaskManager {
             const encoded = JSON.stringify(tasks);
             Zotero.Prefs.set(prefKey, encoded, true);
             this.bindingRaw = encoded;
-            this.savedBindings = signature;
+            this.bindingsDirty = false;
             this.bindingNotice = undefined;
         } catch (error) {
             this.bindingNotice = errorNotice(
@@ -530,8 +571,12 @@ export class PDF2zhTaskManager {
             getHistoryPage: () => this.getHistoryPage(),
             changeHistoryPage: (direction) => this.changeHistoryPage(direction),
             hasActiveTasks: () => this.hasActiveTasks(),
-            hasFailedTasks: () =>
-                this.getTasks().some((task) => task.status === "failed"),
+            hasFailedTasks: () => {
+                for (const task of this.tasks.values()) {
+                    if (task.status === "failed") return true;
+                }
+                return false;
+            },
             onTasksChanged: (listener: () => void) =>
                 this.onTasksChanged(listener),
             refreshTasks: () => this.refreshTasks(),
@@ -540,7 +585,8 @@ export class PDF2zhTaskManager {
                 const task = this.tasks.get(taskId);
                 if (task) await exportDiagnostics(task.serverUrl, { ...task });
             },
-            retryTask: (taskId: string) => this.retryTask(taskId),
+            retryTask: (taskId, importOnly) =>
+                this.retryTask(taskId, importOnly),
             repairTask: (taskId: string) => this.repairTask(taskId),
             reloginChatGPT: (taskId: string) => {
                 const task = this.tasks.get(taskId);
@@ -592,7 +638,17 @@ export class PDF2zhTaskManager {
     }
 
     static getTasks(): PluginTask[] {
-        return Array.from(this.tasks.values()).sort((left, right) =>
+        return this.sortedTasks();
+    }
+
+    private static sortedTasks(
+        include?: (task: PluginTask) => boolean,
+    ): PluginTask[] {
+        const rows = [];
+        for (const task of this.tasks.values()) {
+            if (!include || include(task)) rows.push(task);
+        }
+        return rows.sort((left, right) =>
             right.createdAt.localeCompare(left.createdAt),
         );
     }
@@ -626,7 +682,7 @@ export class PDF2zhTaskManager {
             do {
                 this.refreshAgain = false;
                 await this.refreshTasksInternal();
-            } while (this.refreshAgain);
+            } while (this.refreshAgain && !this.stopped);
         })();
         try {
             await this.pollPromise;
@@ -692,23 +748,37 @@ export class PDF2zhTaskManager {
         this.ensureEventStreams();
     }
 
-    static async retryTask(taskId: string): Promise<void> {
+    static async retryTask(taskId: string, importOnly = false): Promise<void> {
         this.requireBindings();
         const task = this.tasks.get(taskId);
         if (!task) {
             throw new Error("任务不存在");
         }
-        if (task.canResume) return this.resumeTask(taskId);
+        // The button may still describe a previous snapshot. Importing a PDF
+        // never authorizes a new model request, even after the import finishes.
+        if (
+            importOnly &&
+            (task.importState !== "failed" || !canDownloadTaskResult(task))
+        )
+            return;
+        if (!importOnly && task.canResume) return this.resumeTask(taskId);
 
         if (canDownloadTaskResult(task) && task.importState === "failed") {
             this.updateLocalTask(taskId, {
                 importState: "pending",
                 importError: undefined,
             });
-            await this.importer.importTaskOutputs(taskId);
+            await this.importPendingTask(taskId);
             return;
         }
-        if (task.status === "incomplete") return this.repairTask(taskId);
+        if (task.status === "incomplete") {
+            if (
+                canDownloadTaskResult(task) &&
+                ["pending", "importing"].includes(task.importState)
+            )
+                return;
+            return this.repairTask(taskId);
+        }
 
         const generation = this.syncState(task.serverUrl).generation;
         const snapshot = await ServerTaskClient.retryTask(
@@ -732,7 +802,15 @@ export class PDF2zhTaskManager {
                 (canDownloadTaskResult(task) && task.importState === "failed"),
         );
         for (const task of failedTasks) {
-            await this.retryTask(task.taskId);
+            const latest = this.tasks.get(task.taskId);
+            if (
+                !latest ||
+                latest.attempt !== task.attempt ||
+                latest.status !== task.status ||
+                latest.importState !== task.importState
+            )
+                continue;
+            await this.retryTask(task.taskId, task.importState === "failed");
         }
     }
 
@@ -768,7 +846,7 @@ export class PDF2zhTaskManager {
     }
 
     static async resumeTasks(): Promise<void> {
-        const tasks = this.getTasks()
+        const tasks = Array.from(this.tasks.values())
             .filter((task) => task.canResume)
             .sort((a, b) =>
                 (a.timing?.queuedAt || a.createdAt).localeCompare(
@@ -792,7 +870,7 @@ export class PDF2zhTaskManager {
     }
 
     static async clearFailedTasks(): Promise<void> {
-        const failedTasks = this.getTasks().filter(
+        const failedTasks = Array.from(this.tasks.values()).filter(
             (task) => task.status === "failed",
         );
         if (failedTasks.length === 0) {
@@ -810,12 +888,12 @@ export class PDF2zhTaskManager {
                     task.serverUrl === serverUrl &&
                     this.tasks.get(task.taskId) === task
                 ) {
-                    this.removeLocalTask(task.taskId);
+                    this.removeTaskRecord(task.taskId);
                 }
             }
+            this.notifyTasksChanged();
         }
 
-        this.notifyTasksChanged();
         this.ensureEventStreams();
         await this.refreshTasks();
     }
@@ -998,38 +1076,45 @@ export class PDF2zhTaskManager {
         }
 
         for (const serverUrl of serverUrls) {
-            const startedAt = this.changeSequence;
-            const before = new Map(this.tasks);
+            if (this.stopped) return;
+            const before = new Map<string, PluginTask>();
+            const tracked = [];
             const state = this.syncState(serverUrl);
+            const page = this.pages.get(serverUrl);
+            for (const task of this.tasks.values()) {
+                if (task.serverUrl !== serverUrl) continue;
+                before.set(task.taskId, task);
+                if (
+                    ACTIVE_STATUSES.includes(task.status) ||
+                    task.canResume ||
+                    page?.visible.has(task.taskId) ||
+                    (task.source === "local" &&
+                        ["pending", "importing", "failed"].includes(
+                            task.importState,
+                        ) &&
+                        (!state.instanceId ||
+                            task.serverInstanceId !== state.instanceId ||
+                            canDownloadTaskResult(task)))
+                )
+                    tracked.push(task.taskId);
+            }
+            const deleted = new Set<string>();
+            this.deletedDuringQuery = deleted;
             const generation = state.generation;
             let list: ServerTaskList;
             try {
                 list = await ServerTaskClient.listTasks(serverUrl, {
-                    cursor: this.pages.get(serverUrl)?.cursors[
-                        this.historyPage
-                    ],
-                    tracked: [...this.tasks.values()]
-                        .filter(
-                            (task) =>
-                                task.serverUrl === serverUrl &&
-                                (ACTIVE_STATUSES.includes(task.status) ||
-                                    task.canResume ||
-                                    this.pages
-                                        .get(serverUrl)
-                                        ?.visible.has(task.taskId) ||
-                                    (task.source === "local" &&
-                                        [
-                                            "pending",
-                                            "importing",
-                                            "failed",
-                                        ].includes(task.importState) &&
-                                        (!state.instanceId ||
-                                            task.serverInstanceId !==
-                                                state.instanceId ||
-                                            canDownloadTaskResult(task)))),
-                        )
-                        .map((task) => task.taskId),
+                    cursor: page?.cursors[this.historyPage],
+                    tracked,
                 });
+                // Validate the entire batch before changing any record or watermark.
+                if (
+                    list.tasks.some(
+                        (task) =>
+                            !this.validSnapshot(task, list.serverInstanceId),
+                    )
+                )
+                    throw new Error("Invalid task snapshot");
             } catch (error) {
                 if (this.stopped || generation !== state.generation) continue;
                 if (
@@ -1053,6 +1138,8 @@ export class PDF2zhTaskManager {
                     this.notifyTaskListeners();
                 }
                 continue;
+            } finally {
+                this.deletedDuringQuery = undefined;
             }
             if (this.stopped) return;
             if (generation !== state.generation) {
@@ -1060,98 +1147,130 @@ export class PDF2zhTaskManager {
                 continue;
             }
             if (!this.acceptInstance(serverUrl, list)) continue;
-            if (this.taskStoreErrors.delete(serverUrl))
-                this.notifyTaskListeners();
-            const versioned =
-                list.serverInstanceId !== undefined &&
-                list.revision !== undefined;
-            if (versioned && list.revision! < state.watermark) continue;
-            const snapshots = list.tasks;
-            if (
-                list.scope === "dashboard" &&
-                list.pagination &&
-                list.visibleTaskIds
-            ) {
-                const oldPage = this.pages.get(serverUrl);
-                this.pages.set(serverUrl, {
-                    cursors: oldPage?.cursors || [undefined],
-                    visible: new Set(list.visibleTaskIds),
-                    next: list.pagination.nextCursor || undefined,
-                    hasMore: list.pagination.hasMore,
-                    total: list.pagination.totalHistory,
-                });
-            } else this.pages.delete(serverUrl);
-            const serverTaskIds = new Set(
-                snapshots.map((snapshot) => snapshot.taskId),
-            );
-            snapshots.forEach((snapshot) => {
-                if (
-                    !this.tasks.has(snapshot.taskId) &&
-                    (this.taskChanges.get(snapshot.taskId) || 0) > startedAt
-                )
-                    return;
-                this.upsertTask(snapshot, serverUrl, {}, true);
-            });
-            for (const task of this.getTasks()) {
-                if (task.serverUrl !== serverUrl) {
-                    continue;
-                }
-                const newerThanList =
-                    versioned &&
-                    task.serverInstanceId === list.serverInstanceId &&
-                    (task.revision || 0) > list.revision!;
-                const canReconcile =
-                    versioned && task.serverInstanceId === list.serverInstanceId
-                        ? !newerThanList
-                        : before.get(task.taskId) === task;
-                if (
-                    (list.scope !== "dashboard" ||
-                        list.missingTaskIds?.includes(task.taskId)) &&
-                    !serverTaskIds.has(task.taskId) &&
-                    !newerThanList &&
-                    canReconcile
-                ) {
-                    this.removeLocalTask(task.taskId);
-                }
-            }
-            if (versioned) {
-                state.watermark = list.revision!;
-                for (const [taskId, revision] of state.deleted) {
-                    if (revision <= state.watermark)
-                        state.deleted.delete(taskId);
-                }
-            }
-            // Remote history can be fetched again. Keep local attachment bindings
-            // even when their history page is not loaded.
-            const page = this.pages.get(serverUrl);
-            if (page)
-                for (const task of this.tasks.values()) {
-                    if (
-                        task.serverUrl === serverUrl &&
-                        task.source !== "local" &&
-                        !page.visible.has(task.taskId) &&
-                        !ACTIVE_STATUSES.includes(task.status) &&
-                        !task.canResume
-                    )
-                        this.tasks.delete(task.taskId);
-                }
-            this.notifyTaskListeners();
+            this.applyTaskList(serverUrl, list, before, deleted);
         }
 
         await this.importCompletedLocalTasks();
         this.ensureEventStreams();
     }
 
+    private static applyTaskList(
+        serverUrl: string,
+        list: ServerTaskList,
+        before: Map<string, PluginTask>,
+        deleted: Set<string>,
+    ): void {
+        const state = this.syncState(serverUrl);
+        const versioned =
+            list.serverInstanceId !== undefined && list.revision !== undefined;
+        if (versioned && list.revision! < state.watermark) return;
+        this.taskStoreErrors.delete(serverUrl);
+        const snapshots = list.tasks;
+        if (
+            list.scope === "dashboard" &&
+            list.pagination &&
+            list.visibleTaskIds
+        ) {
+            const oldPage = this.pages.get(serverUrl);
+            this.pages.set(serverUrl, {
+                cursors: oldPage?.cursors || [undefined],
+                visible: new Set(list.visibleTaskIds),
+                next: list.pagination.nextCursor || undefined,
+                hasMore: list.pagination.hasMore,
+                total: list.pagination.totalHistory,
+            });
+        } else this.pages.delete(serverUrl);
+        const serverTaskIds = new Set<string>();
+        const missing = new Set(list.missingTaskIds);
+        for (const snapshot of snapshots) {
+            serverTaskIds.add(snapshot.taskId);
+            if (
+                !this.tasks.has(snapshot.taskId) &&
+                deleted.has(snapshot.taskId)
+            )
+                continue;
+            this.upsertTask(snapshot, serverUrl, {}, true);
+        }
+        for (const task of this.tasks.values()) {
+            if (
+                task.serverUrl !== serverUrl ||
+                serverTaskIds.has(task.taskId) ||
+                (list.scope === "dashboard" && !missing.has(task.taskId))
+            )
+                continue;
+            const newerThanList =
+                versioned &&
+                task.serverInstanceId === list.serverInstanceId &&
+                (task.revision || 0) > list.revision!;
+            const canReconcile =
+                versioned && task.serverInstanceId === list.serverInstanceId
+                    ? !newerThanList
+                    : before.get(task.taskId) === task;
+            if (canReconcile) this.removeTaskRecord(task.taskId);
+        }
+        if (versioned) {
+            state.watermark = list.revision!;
+            for (const [taskId, revision] of state.deleted) {
+                if (revision <= state.watermark) state.deleted.delete(taskId);
+            }
+        }
+        // Remote history can be fetched again. Keep local attachment bindings
+        // even when their history page is not loaded.
+        const page = this.pages.get(serverUrl);
+        if (page)
+            for (const task of this.tasks.values()) {
+                if (
+                    task.serverUrl === serverUrl &&
+                    task.source !== "local" &&
+                    !page.visible.has(task.taskId) &&
+                    !ACTIVE_STATUSES.includes(task.status) &&
+                    !task.canResume
+                )
+                    this.tasks.delete(task.taskId);
+            }
+        // Publish the reconciled snapshot once, before starting any imports.
+        this.notifyTasksChanged();
+    }
+
+    private static needsImport(task: PluginTask): boolean {
+        return (
+            task.source === "local" &&
+            task.importState === "pending" &&
+            canDownloadTaskResult(task)
+        );
+    }
+
+    private static async importPendingTask(taskId: string): Promise<void> {
+        const task = this.tasks.get(taskId);
+        if (
+            this.stopped ||
+            this.bindingNotice ||
+            !task ||
+            !this.needsImport(task)
+        )
+            return;
+        try {
+            await this.importer.importTaskOutputs(taskId);
+        } finally {
+            // A failed preference write hides the task from the importer. Resume
+            // from its last output receipt after storage becomes writable again.
+            const current = this.tasks.get(taskId);
+            if (
+                current?.importState === "importing" &&
+                current.attempt === task.attempt &&
+                current.itemID === task.itemID
+            ) {
+                this.storeTask({ ...current, importState: "pending" });
+                this.notifyTaskListeners();
+            }
+        }
+    }
+
     private static async importCompletedLocalTasks(): Promise<void> {
         if (this.stopped || this.bindingNotice) return;
-        for (const task of this.getTasks()) {
-            if (
-                task.source === "local" &&
-                canDownloadTaskResult(task) &&
-                task.importState === "pending"
-            ) {
-                await this.importer.importTaskOutputs(task.taskId);
-            }
+        for (const task of this.sortedTasks(this.needsImport)) {
+            if (this.stopped || this.bindingNotice) break;
+            await this.importPendingTask(task.taskId);
         }
     }
 
@@ -1161,12 +1280,14 @@ export class PDF2zhTaskManager {
         overrides: Partial<PluginTask> = {},
         fromList = false,
     ) {
+        if (!fromList && !this.validSnapshot(snapshot))
+            throw new Error("Invalid task snapshot");
         if (!this.acceptInstance(serverUrl, snapshot)) return;
         const state = this.syncState(serverUrl);
         const existing = this.tasks.get(snapshot.taskId);
+        // Older records may carry an empty instance ID and a placeholder revision of zero.
         const versioned =
-            snapshot.serverInstanceId !== undefined &&
-            snapshot.revision !== undefined;
+            !!snapshot.serverInstanceId && snapshot.revision !== undefined;
         const deletedRevision = state.deleted.get(snapshot.taskId);
         if (
             versioned &&
@@ -1199,7 +1320,8 @@ export class PDF2zhTaskManager {
                 snapshot.timing.totalSeconds >=
                     (existing.timing?.totalSeconds || 0)
             ) {
-                this.updateLocalTask(snapshot.taskId, {
+                this.storeTask({
+                    ...existing,
                     timing: snapshot.timing,
                 });
             }
@@ -1294,9 +1416,8 @@ export class PDF2zhTaskManager {
             nextTask.importError = undefined;
             nextTask.importedOutputs = [];
         }
-        this.tasks.set(snapshot.taskId, this.normalizeImportState(nextTask));
-        this.taskChanges.set(snapshot.taskId, ++this.changeSequence);
-        this.notifyTasksChanged();
+        this.storeTask(nextTask);
+        if (!fromList) this.notifyTasksChanged();
     }
 
     private static updateLocalTask(
@@ -1312,21 +1433,15 @@ export class PDF2zhTaskManager {
         if (!current) {
             return;
         }
-        this.tasks.set(
-            taskId,
-            this.normalizeImportState({
-                ...current,
-                ...patch,
-            }),
-        );
-        this.taskChanges.set(taskId, ++this.changeSequence);
+        this.storeTask({ ...current, ...patch });
         this.notifyTasksChanged();
     }
 
-    private static removeLocalTask(taskId: string): void {
+    private static removeTaskRecord(taskId: string): void {
+        if (this.tasks.get(taskId)?.source === "local")
+            this.bindingsDirty = true;
         this.tasks.delete(taskId);
-        this.taskChanges.set(taskId, ++this.changeSequence);
-        this.notifyTasksChanged();
+        this.deletedDuringQuery?.add(taskId);
     }
 
     private static syncState(serverUrl: string): ServerSyncState {
@@ -1414,17 +1529,34 @@ export class PDF2zhTaskManager {
         serverUrl: string,
         event: ServerTaskEvent,
     ) {
-        if (this.stopped || !this.acceptInstance(serverUrl, event)) return;
+        if (this.stopped) return;
+        const snapshot = event.type === "snapshot" || event.type === "task";
+        if (
+            snapshot &&
+            (!event.task ||
+                !this.validSnapshot(event.task, event.serverInstanceId))
+        )
+            return;
+        if (
+            event.type === "deleted" &&
+            (typeof event.taskId !== "string" || !event.taskId)
+        )
+            return;
+        if (
+            event.revision !== undefined &&
+            (!Number.isSafeInteger(event.revision) || event.revision < 0)
+        )
+            return;
+        if (!this.acceptInstance(serverUrl, event)) return;
         if (event.type === "resync") {
             void this.refreshTasks();
             return;
         }
-        if (
-            (event.type === "snapshot" || event.type === "task") &&
-            event.task
-        ) {
+        if (snapshot && event.task) {
             this.upsertTask(event.task, serverUrl);
-            void this.importCompletedLocalTasks();
+            void this.importPendingTask(event.task.taskId).catch((error) =>
+                ztoolkit.log(error),
+            );
             return;
         }
 
@@ -1444,7 +1576,8 @@ export class PDF2zhTaskManager {
                     return;
                 state.deleted.set(event.taskId, event.revision);
             }
-            this.removeLocalTask(event.taskId);
+            this.removeTaskRecord(event.taskId);
+            this.notifyTasksChanged();
             this.ensureEventStreams();
         }
     }

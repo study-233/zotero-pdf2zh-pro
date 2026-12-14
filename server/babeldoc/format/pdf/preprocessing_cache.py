@@ -4,6 +4,7 @@ import logging
 from dataclasses import fields, is_dataclass
 from functools import lru_cache
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import get_args, get_origin
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -34,24 +35,48 @@ _OCR_FLAGS = (
 
 
 @lru_cache(maxsize=None)
-def _schema(cls):
-    return {field.name: field.type for field in fields(cls)}
-
-
-def _restore(cls, value):
-    """Decode only the static IR dataclasses; never deserialize executable objects."""
-    if value is None:
-        return None
+def _decoder(cls):
+    """Plan conversions once per IR type. Never resolve types from archive data."""
     if get_origin(cls) is list:
-        return [_restore(get_args(cls)[0], item) for item in value]
+        decode = _decoder(get_args(cls)[0])
+
+        def decode_list(values):
+            if not isinstance(values, list):
+                raise ValueError("Unexpected IR list")
+            if decode is not None:
+                for index, value in enumerate(values):
+                    values[index] = decode(value)
+            return values
+        return decode_list
     if get_args(cls):  # The IR uses T | None for optional fields.
-        return _restore(get_args(cls)[0], value)
-    if is_dataclass(cls):
-        schema = _schema(cls)
-        if value.keys() != schema.keys():
+        return _decoder(get_args(cls)[0])
+    if not is_dataclass(cls):
+        return None
+    schema = {field.name: _decoder(field.type) for field in fields(cls)}
+    nested = [(name, decode) for name, decode in schema.items() if decode is not None]
+
+    def decode_record(value):
+        if not isinstance(value, dict) or value.keys() != schema.keys():
             raise ValueError("Unexpected IR schema")
-        return cls(**{key: _restore(schema[key], item) for key, item in value.items()})
-    return value
+        for name, decode in nested:
+            if value[name] is not None:
+                value[name] = decode(value[name])
+        return cls(**value)
+    return decode_record
+
+
+def source_digest(path, check_cancelled):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            check_cancelled()
+            digest.update(chunk)
+    return digest
+
+
+def source_fingerprint(config):
+    return (getattr(config, "preprocessing_source_hash", None)
+            or source_digest(config.input_file, config.raise_if_cancelled).hexdigest())
 
 
 class PreprocessingCache:
@@ -62,9 +87,8 @@ class PreprocessingCache:
         if recovery is None or config.debug or config.only_parse_generate_pdf:
             return
         source_key = getattr(config, "preprocessing_source_key", None)
-        source_hash = hashlib.sha256(
-            orjson.dumps(source_key) if source_key is not None else Path(config.input_file).read_bytes()
-        ).hexdigest()
+        source_hash = (hashlib.sha256(orjson.dumps(source_key)).hexdigest()
+                       if source_key is not None else source_fingerprint(config))
         self.path = recovery.path.parent / f"preprocessing-{source_hash[:16]}.zip"
         settings = {name: getattr(config, name) for name in _SETTINGS}
         model = config.doc_layout_model
@@ -80,6 +104,37 @@ class PreprocessingCache:
         context = config.shared_context_cross_split_part
         self.initial_counts = (context.valid_char_count_total, context.total_valid_text_token_count)
 
+    def _read_document(self, archive, metadata):
+        if "page_count" not in metadata:
+            # Existing tasks store the entire document as a single JSON member.
+            return _decoder(il_version_1.Document)(orjson.loads(archive.read("document.json")))
+        count = metadata["page_count"]
+        if type(count) is not int or count < 0 or count + 2 != len(archive.infolist()):
+            raise ValueError("Unexpected checkpoint page count")
+        document = il_version_1.Document(total_pages=metadata["total_pages"])
+        decode = _decoder(il_version_1.Page)
+        for index in range(count):
+            self.config.raise_if_cancelled()
+            document.page.append(decode(orjson.loads(archive.read(f"pages/{index}.json"))))
+        return document
+
+    def _restore_pdf(self, archive, prepared_path, document):
+        # Avoid a full in-memory copy. Commit only after CRC and PDF validation.
+        temp = NamedTemporaryFile(dir=Path(prepared_path).parent, suffix=".pdf", delete=False)
+        path = Path(temp.name)
+        try:
+            with temp, archive.open("input.pdf") as source:
+                while chunk := source.read(1024 * 1024):
+                    self.config.raise_if_cancelled()
+                    temp.write(chunk)
+            with pymupdf.open(path) as pdf:
+                if any(page.page_number < 0 or page.page_number >= len(pdf) for page in document.page):
+                    raise ValueError("Checkpoint page count mismatch")
+            self.config.raise_if_cancelled()
+            path.replace(prepared_path)
+        finally:
+            path.unlink(missing_ok=True)
+
     def load(self, prepared_path):
         if self.path is None:
             return None
@@ -93,24 +148,18 @@ class PreprocessingCache:
                 if metadata["identity"] != self.identity:
                     self.config.report_parse_progress("preprocessing_cache_miss", force=True)
                     return None
-                document = _restore(il_version_1.Document, orjson.loads(archive.read("document.json")))
-                pdf_bytes = archive.read("input.pdf")
-            media_boxes = {int(key): value for key, value in metadata["media_boxes"].items()}
-            flags = metadata["ocr_flags"]
-            if set(flags) != set(_OCR_FLAGS) or any(type(value) is not bool for value in flags.values()):
-                raise ValueError("Invalid OCR state")
-            auto_ocr = metadata["auto_ocr"]
-            if type(auto_ocr) is not bool:
-                raise ValueError("Invalid shared OCR state")
-            counts = metadata["valid_counts"]
-            if len(counts) != 2 or any(type(value) is not int or value < 0 for value in counts):
-                raise ValueError("Invalid text statistics")
-            # Validate before replacing the working input or changing config.
-            with pymupdf.open(stream=pdf_bytes, filetype="pdf") as pdf:
-                if any(page.page_number < 0 or page.page_number >= len(pdf) for page in document.page):
-                    raise ValueError("Checkpoint page count mismatch")
-            self.config.raise_if_cancelled()
-            Path(prepared_path).write_bytes(pdf_bytes)
+                media_boxes = {int(key): value for key, value in metadata["media_boxes"].items()}
+                flags = metadata["ocr_flags"]
+                if set(flags) != set(_OCR_FLAGS) or any(type(value) is not bool for value in flags.values()):
+                    raise ValueError("Invalid OCR state")
+                auto_ocr = metadata["auto_ocr"]
+                if type(auto_ocr) is not bool:
+                    raise ValueError("Invalid shared OCR state")
+                counts = metadata["valid_counts"]
+                if len(counts) != 2 or any(type(value) is not int or value < 0 for value in counts):
+                    raise ValueError("Invalid text statistics")
+                document = self._read_document(archive, metadata)
+                self._restore_pdf(archive, prepared_path, document)
             pdf = pymupdf.open(prepared_path)
             try:
                 self.config.report_parse_progress("preprocessing_cache_hit", force=True, completedPages=len(document.page))
@@ -137,6 +186,8 @@ class PreprocessingCache:
             self.config.raise_if_cancelled()
             metadata = {
                 "identity": self.identity,
+                "page_count": len(document.page),
+                "total_pages": document.total_pages,
                 "media_boxes": media_boxes,
                 "ocr_flags": {name: getattr(self.config, name) for name in _OCR_FLAGS},
                 "auto_ocr": self.config.shared_context_cross_split_part.auto_enabled_ocr_workaround,
@@ -147,8 +198,15 @@ class PreprocessingCache:
             }
             with ZipFile(temporary, "w", compression=ZIP_DEFLATED, compresslevel=1) as archive:
                 archive.writestr("metadata.json", orjson.dumps(metadata, option=orjson.OPT_NON_STR_KEYS))
-                archive.writestr("document.json", orjson.dumps(document, default=_orjson_default))
-                archive.write(prepared_path, "input.pdf")
+                for index, page in enumerate(document.page):
+                    self.config.raise_if_cancelled()
+                    archive.writestr(f"pages/{index}.json", orjson.dumps(page, default=_orjson_default))
+                with Path(prepared_path).open("rb") as source, archive.open(
+                    "input.pdf", "w", force_zip64=True
+                ) as target:
+                    while chunk := source.read(1024 * 1024):
+                        self.config.raise_if_cancelled()
+                        target.write(chunk)
             self.config.raise_if_cancelled()
             temporary.replace(self.path)
         except Exception as error:

@@ -2,6 +2,7 @@
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -29,9 +30,12 @@ class TaskStoreTests(unittest.TestCase):
                    b'{"tasks": {}, "submissions": {}}', b'{"tasks": [], "schemaVersion": 99}',
                    b'{"tasks": [], "submissions": {"id": {}}}',
                    b'{"tasks": [], "unknown": NaN}',
+                   b'{"tasks": [], "unknown": 1e999}',
                    json.dumps({"tasks": [self.record(), {"task_id": "partial"}]}).encode(),
                    json.dumps({"tasks": [self.record(), self.record()]}).encode(),
                    json.dumps({"tasks": [{**self.record(), "timing": {"queueSeconds": "bad"}}]}).encode(),
+                   json.dumps({"tasks": [{**self.record(), "timing": {"queueSeconds": 1}}]}).encode(),
+                   json.dumps({"tasks": [{**self.record(), "metrics": {"stageDurations": []}}]}).encode(),
                    json.dumps({"tasks": [{**self.record(), "result_files": {"dual": {"filename": "lost.pdf"}}}]}).encode()]
         for raw in invalid:
             with self.subTest(raw=raw):
@@ -127,6 +131,30 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(set(manager._tasks), {"original"})
         self.assertFalse(list(self.root.glob("*.tmp")))
         self.assertTrue(manager._pending.empty())
+
+    def test_unserializable_submission_rolls_back_before_acknowledgement(self):
+        from task_manager import TaskPersistenceError
+        source = self.root / "test.pdf"
+        source.write_bytes(b"pdf")
+        cases = (
+            ("record", patch.object(TaskManager, "_record_to_persistence", side_effect=TypeError), 1),
+            ("snapshot", patch("task_manager.copy.deepcopy", side_effect=RecursionError), 1),
+            ("encode", nullcontext(), float("nan")),
+        )
+        for phase, failure, qps in cases:
+            with self.subTest(phase=phase):
+                manager = TaskManager(self.path)
+                self.addCleanup(manager.close)
+                with failure, self.assertRaises(TaskPersistenceError):
+                    manager.create_task(task_id="invalid", file_name="test.pdf", service="openai",
+                        output_modes=["dual"], request_payload={"input_path": str(source), "qps": qps},
+                        workspace_dir=self.root / "invalid", request_id="request-id")
+                self.assertTrue(manager.task_store_health()["writeFailed"])
+                self.assertFalse(self.path.exists())
+                self.assertFalse(manager._tasks)
+                self.assertFalse(manager._submissions)
+                self.assertTrue(manager._pending.empty())
+                self.assertIsNone(manager._worker)
 
     def operation_manager(self, status='failed'):
         from pdf2zh_pro.pdf import TranslationOutputFile

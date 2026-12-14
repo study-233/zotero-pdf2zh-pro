@@ -10,6 +10,7 @@ import threading
 import time
 from asyncio import CancelledError
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import pymupdf
@@ -28,6 +29,8 @@ from babeldoc.format.pdf.document_il import il_version_1
 from babeldoc.format.pdf.document_il.backend.pdf_creater import SAVE_PDF_STAGE_NAME
 from babeldoc.format.pdf.document_il.backend.pdf_creater import SUBSET_FONT_STAGE_NAME
 from babeldoc.format.pdf.document_il.backend.pdf_creater import PDFCreater
+from babeldoc.format.pdf.document_il.backend.pdf_creater import discard_temporary_pdf
+from babeldoc.format.pdf.document_il.backend.pdf_creater import open_checked_pdf
 from babeldoc.format.pdf.document_il.backend.pdf_creater import reproduce_cmap
 from babeldoc.format.pdf.document_il.midend.add_debug_information import (
     AddDebugInformation,
@@ -46,7 +49,7 @@ from babeldoc.format.pdf.document_il.midend.styles_and_formulas import StylesAnd
 from babeldoc.format.pdf.document_il.midend.typesetting import Typesetting
 from babeldoc.format.pdf.document_il.utils.fontmap import FontMapper
 from babeldoc.format.pdf.document_il.xml_converter import XMLConverter
-from babeldoc.format.pdf.preprocessing_cache import PreprocessingCache
+from babeldoc.format.pdf.preprocessing_cache import PreprocessingCache, source_fingerprint
 from babeldoc.format.pdf.result_merger import ResultMerger
 from babeldoc.format.pdf.split_manager import SplitManager
 from babeldoc.format.pdf.translation_config import TranslateResult
@@ -169,68 +172,58 @@ def check_metadata(pdf: Document):
         )
 
 
-def add_metadata(
-    translate_result: TranslateResult, translate_config: TranslationConfig
-):
-    processed = []
+def _set_output_metadata(pdf, translate_config):
+    meta = pdf.metadata
+    if not meta:
+        meta = {}
+    creator = meta.get("creator", None)
+    producer = meta.get("producer", None)
+    if producer:
+        if not creator:
+            creator = producer
+        else:
+            creator += f", {producer}"
+
+    translated_by = f"BabelDOC{WATERMARK_VERSION}_{time.time()}_Translation_generated_by_AI,please_carefully_discern"
+    if translate_config.metadata_extra_data:
+        translated_by += f"_{translate_config.metadata_extra_data}"
+    meta["producer"] = translated_by
+    meta["creator"] = creator
+
+    for k, v in meta.items():
+        if v:
+            # 使用正则替换掉 surrogate 范围内的字符
+            meta[k] = re.sub(r"[\uD800-\uDFFF]", "", v)
+
+    pdf.set_metadata(meta)
+
+
+def _finalize_outputs(translate_result: TranslateResult, translate_config: TranslationConfig):
+    """Repair CMaps and set metadata in one save per unique output."""
+    processed = set()
     for attr in (
-        "mono_pdf_path",
-        "dual_pdf_path",
-        "no_watermark_mono_pdf_path",
-        "no_watermark_dual_pdf_path",
+        "mono_pdf_path", "dual_pdf_path",
+        "no_watermark_mono_pdf_path", "no_watermark_dual_pdf_path",
     ):
         path = getattr(translate_result, attr)
         if not path or path in processed:
             continue
-        processed.append(path)
-
-        temp_path = translate_config.get_working_file_path(f"{path.stem}.cmap.pdf")
-        with pymupdf.open(path) as pdf:
-            meta = pdf.metadata
-            if not meta:
-                meta = {}
-            creator = meta.get("creator", None)
-            producer = meta.get("producer", None)
-            if producer:
-                if not creator:
-                    creator = producer
-                else:
-                    creator += f", {producer}"
-
-            translated_by = f"BabelDOC{WATERMARK_VERSION}_{time.time()}_Translation_generated_by_AI,please_carefully_discern"
-            if translate_config.metadata_extra_data:
-                translated_by += f"_{translate_config.metadata_extra_data}"
-            meta["producer"] = translated_by
-            meta["creator"] = creator
-
-            for k, v in meta.items():
-                if v:
-                    # 使用正则替换掉 surrogate 范围内的字符
-                    meta[k] = re.sub(r"[\uD800-\uDFFF]", "", v)
-
-            pdf.set_metadata(meta)
-            safe_save(pdf, temp_path)
-        shutil.move(temp_path, path)
-
-
-def fix_cmap(translate_result: TranslateResult, translate_config: TranslationConfig):
-    processed = []
-    for attr in (
-        "mono_pdf_path",
-        "dual_pdf_path",
-        "no_watermark_mono_pdf_path",
-        "no_watermark_dual_pdf_path",
-    ):
-        path = getattr(translate_result, attr)
-        if not path or path in processed:
-            continue
-        processed.append(path)
-
-        temp_path = translate_config.get_working_file_path(f"{path.stem}.cmap.pdf")
-        with pymupdf.open(path) as pdf:
-            reproduce_cmap(pdf)
-            safe_save(pdf, temp_path)
-        shutil.move(temp_path, path)
+        processed.add(path)
+        translate_config.raise_if_cancelled()
+        with NamedTemporaryFile(dir=Path(path).parent, suffix=".pdf", delete=False) as temp:
+            pending = Path(temp.name)
+        try:
+            with pymupdf.open(path) as pdf:
+                page_count = len(pdf)
+                reproduce_cmap(pdf)
+                _set_output_metadata(pdf, translate_config)
+                safe_save(pdf, pending)
+            with open_checked_pdf(pending, page_count):
+                pass
+            translate_config.raise_if_cancelled()
+            pending.replace(path)
+        finally:
+            discard_temporary_pdf(pending)
 
 
 def verify_file_hash(file_path: str, expected_hash: str) -> bool:
@@ -357,6 +350,7 @@ async def async_translate(translation_config: TranslationConfig):
         report_interval=translation_config.report_interval,
     ) as pm:
         future = loop.run_in_executor(None, do_translate, pm, translation_config)
+        future.add_done_callback(callback.worker_done)
         terminal_event = None
         cancelled = False
         try:
@@ -455,7 +449,7 @@ class MemoryMonitor:
             except Exception as e:
                 logger.warning(f"Error monitoring memory: {e}")
 
-            time.sleep(self.interval)
+            self.stop_event.wait(self.interval)
 
     def get_peek_memory_psutil(self):
         """Get peak memory usage using psutil (for backwards compatibility)."""
@@ -598,7 +592,7 @@ def do_translate(
                             translation_config.watermark_output_mode
                         )
                         original_doc = Document(original_pdf_path)
-                        preprocessing_source_hash = hashlib.sha256(Path(original_pdf_path).read_bytes()).hexdigest()
+                        preprocessing_source_hash = source_fingerprint(translation_config)
                         for i, split_point in enumerate(split_points):
                             try:
                                 # Create a copy of config for this part
@@ -739,8 +733,7 @@ def do_translate(
         result.original_pdf_path = translation_config.input_file
         result.peak_memory_usage = peak_memory_usage
 
-        fix_cmap(result, translation_config)
-        add_metadata(result, translation_config)
+        _finalize_outputs(result, translation_config)
         try:
             migrate_toc(translation_config, result)
         except Exception as e:

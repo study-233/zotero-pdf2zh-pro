@@ -253,14 +253,10 @@ class ActiveILCreater:
         assert isinstance(total_pages, int)
         assert total_pages > 0
         self.docs.total_pages = total_pages
-        total = 0
-        for page in range(total_pages):
-            if self.translation_config.should_translate_page(page + 1) is False:
-                continue
-            total += 1
+        # run_prepared_pages has already counted the selected physical pages.
         self.progress = self.translation_config.progress_monitor.stage_start(
             self.stage_name,
-            total,
+            total_pages,
         )
 
     def transform_clip_path(

@@ -56,6 +56,23 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(self.memory.lookup('one', 'An efficient software system.', page=1)['matchType'], 'exact')
         self.assertEqual(self.memory.lookup('one', '第九页', side='translation')['source'], second['source'])
 
+    def test_exact_only_misses_do_not_scan_paragraphs_for_substrings(self):
+        self.memory.upsert('one', [entry()])
+        statements = []
+        connect = self.memory.connect
+
+        def traced():
+            db = connect()
+            db.set_trace_callback(statements.append)
+            return db
+
+        with patch.object(self.memory, 'connect', side_effect=traced):
+            for page in (None, 5):
+                self.assertFalse(self.memory.lookup('one', 'physical devices', page=page, exact_only=True)['matched'])
+                self.assertEqual(self.memory.lookup('one', SOURCE, page=page, exact_only=True)['translation'], TARGET)
+        self.assertFalse(any('instr(' in sql.lower() for sql in statements))
+        self.assertEqual(self.memory.lookup('one', 'physical devices', page=5)['matchType'], 'contained')
+
     def test_only_confirmed_nonempty_paragraphs(self):
         entries = [entry()]
         for changes in ({'status': 'failed'}, {'status': 'pending'}, {'status': 'skipped'},

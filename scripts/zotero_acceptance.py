@@ -9,7 +9,7 @@ import sys
 from workspace import ROOT
 
 
-ZOTERO = Path("/Applications/Zotero.app/Contents/MacOS/zotero")
+ZOTERO = Path(os.environ.get("ZOTERO_BIN") or "/Applications/Zotero.app/Contents/MacOS/zotero").expanduser()
 SUITES = ("zotero_import_smoke.py", "zotero_upload_smoke.py", "zotero_reliability_smoke.py")
 
 

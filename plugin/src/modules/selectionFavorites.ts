@@ -41,12 +41,11 @@ const path = () =>
         "selection-favorites-v1.json",
     );
 
-export function favoriteIdentity(
-    entry: Pick<
-        SelectionFavorite,
-        "library" | "attachmentKey" | "pageIndex" | "rects" | "word"
-    >,
-) {
+type FavoriteLocation = Pick<
+    SelectionFavorite,
+    "library" | "attachmentKey" | "pageIndex" | "rects" | "word"
+>;
+export function favoriteIdentity(entry: FavoriteLocation) {
     return JSON.stringify([
         entry.library.type,
         entry.library.groupID || null,
@@ -182,6 +181,26 @@ function protectionError() {
 export async function listFavorites() {
     return clone((await library()).entries);
 }
+
+// Index each committed snapshot lazily. A failed write leaves both the
+// library and its index untouched, and callers never receive mutable entries.
+const favoriteIds = new WeakMap<Library, Map<string, string>>();
+export async function findFavoriteId(location: FavoriteLocation) {
+    // A lookup queued after a save or removal must see its committed result.
+    await writes.catch(() => {});
+    const current = await library();
+    let ids = favoriteIds.get(current);
+    if (!ids) {
+        ids = new Map();
+        for (const entry of current.entries) {
+            const key = favoriteIdentity(entry);
+            if (!ids.has(key)) ids.set(key, entry.id);
+        }
+        favoriteIds.set(current, ids);
+    }
+    return ids.get(favoriteIdentity(location));
+}
+
 function mutate<T>(edit: (entries: SelectionFavorite[]) => T): Promise<T> {
     const task = writes
         .catch(() => {})
@@ -198,20 +217,22 @@ function mutate<T>(edit: (entries: SelectionFavorite[]) => T): Promise<T> {
                 protection = "changed";
                 throw protectionError();
             }
-            const next = clone(current);
+            const backup = JSON.stringify(current);
+            const next: Library = JSON.parse(backup);
             const result = edit(next.entries);
+            const primary = JSON.stringify(next);
             await IOUtils.makeDirectory(PathUtils.parent(path())!, {
                 ignoreExisting: true,
             });
             // Back up the last validated state, including after recovery from a damaged file.
-            await IOUtils.writeUTF8(path() + ".bak", JSON.stringify(current), {
+            await IOUtils.writeUTF8(path() + ".bak", backup, {
                 tmpPath: path() + ".bak.tmp",
             });
-            observedBackup = JSON.stringify(current);
-            await IOUtils.writeUTF8(path(), JSON.stringify(next), {
+            observedBackup = backup;
+            await IOUtils.writeUTF8(path(), primary, {
                 tmpPath: path() + ".tmp",
             });
-            observedPrimary = JSON.stringify(next);
+            observedPrimary = primary;
             loaded = Promise.resolve(next);
             listeners.forEach((fn) => {
                 try {
@@ -226,14 +247,14 @@ function mutate<T>(edit: (entries: SelectionFavorite[]) => T): Promise<T> {
     return task;
 }
 export function saveFavorite(entry: SelectionFavorite, update = false) {
+    const snapshot = clone(entry);
+    const key = favoriteIdentity(snapshot);
     return mutate((entries) => {
-        const index = entries.findIndex(
-            (old) => favoriteIdentity(old) === favoriteIdentity(entry),
-        );
-        if (index < 0) entries.push(entry);
+        const index = entries.findIndex((old) => favoriteIdentity(old) === key);
+        if (index < 0) entries.push(snapshot);
         else if (update)
             entries[index] = {
-                ...entry,
+                ...snapshot,
                 id: entries[index].id,
                 createdAt: entries[index].createdAt,
             };

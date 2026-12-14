@@ -1,10 +1,13 @@
 import asyncio
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
+import orjson
 import pymupdf
 
 import babeldoc.format.pdf.high_level  # Initialize the existing parser import cycle.
@@ -12,7 +15,8 @@ from babeldoc.format.pdf.document_il import il_version_1 as il
 from babeldoc.format.pdf.document_il.frontend.il_creater_active_support import (
     LazyPassthroughInstruction, PassthroughSnapshot,
 )
-from babeldoc.format.pdf.preprocessing_cache import PreprocessingCache
+from babeldoc.format.pdf.preprocessing_cache import PreprocessingCache, source_digest
+from babeldoc.format.pdf.document_il.xml_converter import _orjson_default
 from babeldoc.format.pdf.translation_config import TranslationConfig
 from babeldoc.format.pdf.translation_recovery import TranslationRecovery
 from diagnostics import DiagnosticStore
@@ -42,6 +46,71 @@ class PreprocessingCacheTests(unittest.TestCase):
 
     def save(self):
         self.cache.save(self.document, self.source, {3: {'CropBox': '[0 0 400 500]'}})
+
+    def test_reads_legacy_document_checkpoint(self):
+        self.save()
+        with ZipFile(self.cache.path) as archive:
+            metadata = orjson.loads(archive.read("metadata.json"))
+        metadata.pop("page_count")
+        metadata.pop("total_pages")
+        with ZipFile(self.cache.path, "w") as archive:
+            archive.writestr("metadata.json", orjson.dumps(metadata))
+            archive.writestr("document.json", orjson.dumps(self.document, default=_orjson_default))
+            archive.write(self.source, "input.pdf")
+        document, pdf, _ = self.cache.load(self.root / "restored.pdf")
+        with pdf:
+            self.assertEqual(document.page[0].pdf_paragraph[0].unicode, "Original document")
+            self.assertEqual(len(pdf), 1)
+
+    def test_page_checkpoints_restore_noncontiguous_pages_and_cancel_before_replace(self):
+        with pymupdf.open() as pdf:
+            for _ in range(4):
+                pdf.new_page()
+            pdf.save(self.source)
+        self.document.total_pages = 2
+        self.document.page.append(il.Page(page_number=3))
+        self.cache = PreprocessingCache(self.config)
+        self.save()
+        prepared = self.root / "prepared.pdf"
+        prepared.write_bytes(b"previous")
+        with ZipFile(self.cache.path) as archive:
+            self.assertEqual(set(archive.namelist()), {"metadata.json", "pages/0.json", "pages/1.json", "input.pdf"})
+        with patch.object(self.config, "raise_if_cancelled", side_effect=[None, None, asyncio.CancelledError]):
+            with self.assertRaises(asyncio.CancelledError):
+                self.cache.load(prepared)
+        self.assertEqual(prepared.read_bytes(), b"previous")
+        document, pdf, _ = self.cache.load(prepared)
+        with pdf:
+            self.assertEqual(len(pdf), 4)
+            self.assertEqual([p.page_number for p in document.page], [0, 3])
+            self.assertEqual(document.total_pages, 2)
+
+    def test_invalid_checkpoint_avoids_replacing_working_pdf(self):
+        self.save()
+        prepared = self.root / "prepared.pdf"
+        prepared.write_bytes(b"previous")
+        with ZipFile(self.cache.path) as archive:
+            original = {name: archive.read(name) for name in archive.namelist()}
+        for name, value in (("pages/0.json", b'{"unknown":true}'), ("input.pdf", b"broken")):
+            with self.subTest(name=name), ZipFile(self.cache.path, "w") as archive:
+                for key, data in original.items():
+                    archive.writestr(key, value if key == name else data)
+            self.assertIsNone(self.cache.load(prepared))
+            self.assertEqual(prepared.read_bytes(), b"previous")
+            self.assertEqual(set(self.root.glob("*.pdf")), {prepared, self.source})
+
+    def test_source_digest_is_cancellable_and_identical_to_original_fingerprint(self):
+        data = b"abc" * 500_000
+        self.source.write_bytes(data)
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("full allocation")):
+            digest = source_digest(self.source, lambda: None)
+            self.assertEqual(digest.hexdigest(), hashlib.sha256(data).hexdigest())
+            with patch.object(self.config, "raise_if_cancelled", side_effect=[None, asyncio.CancelledError]):
+                with self.assertRaises(asyncio.CancelledError):
+                    source_digest(self.source, self.config.raise_if_cancelled)
+            self.config.preprocessing_source_hash = digest.hexdigest()
+            with patch.object(Path, "open", side_effect=AssertionError("second read")):
+                self.assertIn(digest.hexdigest(), PreprocessingCache(self.config).identity)
 
     def test_checkpoint_is_before_translation_and_preserves_graphics_and_ocr(self):
         self.config.ocr_workaround = True

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import heapq
 import json
 import logging
 import math
@@ -16,6 +17,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC
 from datetime import datetime
+from itertools import count, islice
 from pathlib import Path
 from typing import Any
 from typing import Callable
@@ -32,6 +34,8 @@ from task_runtime import run_translation, CleanupFailed, recover_leases
 TaskStatus = str
 LOGGER = logging.getLogger("zotero_pdf2zh_server.tasks")
 MEMORY_RETRY_SECONDS = (2, 5, 15, 60)
+DIAGNOSTIC_TASK_LIMIT = 2000
+DIAGNOSTIC_EVIDENCE_LIMIT = 3
 
 
 class TaskStoreError(OSError):
@@ -106,7 +110,7 @@ class TaskRecord:
             self.timing = self.timing_snapshot()
         self._timer_phase = phase
         self._timer_started = time.monotonic()
-        if phase == "executionSeconds" and self.timing["startedAt"] is None:
+        if phase == "executionSeconds" and self.timing.get("startedAt") is None:
             self.timing["startedAt"] = utc_now_iso()
         if terminal:
             self.timing["finishedAt"] = utc_now_iso()
@@ -153,10 +157,11 @@ class TaskRecord:
         }
         payload.update(self.progress_detail)
         if self.metrics is not None:
-            payload["metrics"] = copy.deepcopy(self.metrics)
-            if payload["timing"] is not None:
-                payload["metrics"].setdefault("stageDurations", {})["Queue Wait"] = payload["timing"]["queueSeconds"]
-        return copy.deepcopy(payload)
+            payload["metrics"] = self.metrics
+        snapshot = copy.deepcopy(payload)
+        if self.metrics is not None and snapshot["timing"] is not None:
+            snapshot["metrics"].setdefault("stageDurations", {})["Queue Wait"] = snapshot["timing"]["queueSeconds"]
+        return snapshot
 
 
 @dataclass(eq=False)
@@ -166,6 +171,15 @@ class TaskSubscription:
         default_factory=lambda: queue.Queue(maxsize=128)
     )
     overflow_revision: int | None = None
+
+
+@dataclass(order=True, frozen=True)
+class _MemorySync:
+    due: float
+    sequence: int
+    task_id: str
+    attempt: int
+    retries: int
 
 
 class TaskManager:
@@ -182,7 +196,9 @@ class TaskManager:
         self._worker: threading.Thread | None = None
         self._closed = False
         self._memory_condition = threading.Condition(self._lock)
-        self._memory_pending = {}
+        self._memory_pending: dict[str, _MemorySync] = {}
+        self._memory_queue: list[_MemorySync] = []
+        self._memory_sequence = count()
         self._memory_worker = None
         self._persistence_path = (
             Path(persistence_path) if persistence_path is not None else None
@@ -206,6 +222,13 @@ class TaskManager:
         return record and (record.status == "completed" or
                           (record.status == "incomplete" and record.result_files))
 
+    def _enqueue_memory_sync_locked(self, task_id, attempt, *, delay=0, retries=0):
+        # FIFO for equal deadlines. A manual retry supersedes a delayed job
+        # without scanning or rebuilding the entire startup backlog.
+        job = _MemorySync(time.monotonic() + delay, next(self._memory_sequence), task_id, attempt, retries)
+        self._memory_pending[task_id] = job
+        heapq.heappush(self._memory_queue, job)
+
     def _schedule_memory_sync(self, task_id):
         if not self._persistence_path:
             return
@@ -213,7 +236,10 @@ class TaskManager:
             record = self._tasks.get(task_id)
             if self._closed or self._store_error or not self._has_memory_source(record):
                 return
-            self._memory_pending[task_id] = (record.attempt, time.monotonic(), 0)
+            pending = self._memory_pending.get(task_id)
+            if pending and pending.attempt == record.attempt and not pending.retries:
+                return
+            self._enqueue_memory_sync_locked(task_id, record.attempt)
             if self._memory_worker is None:
                 self._memory_worker = threading.Thread(target=self._sync_memories, daemon=True, name="translation-memory-sync")
                 self._memory_worker.start()
@@ -246,13 +272,20 @@ class TaskManager:
         while True:
             with self._memory_condition:
                 if self._closed or self._store_error or not self._memory_pending:
+                    self._memory_pending.clear()
+                    self._memory_queue.clear()
                     self._memory_worker = None
                     return
-                task_id = min(self._memory_pending, key=lambda key: self._memory_pending[key][1])
-                attempt, due, retries = self._memory_pending[task_id]
-                if due > time.monotonic():
-                    self._memory_condition.wait(due - time.monotonic())
+                job = self._memory_queue[0]
+                if self._memory_pending.get(job.task_id) is not job:
+                    heapq.heappop(self._memory_queue)
                     continue
+                delay = job.due - time.monotonic()
+                if delay > 0:
+                    self._memory_condition.wait(delay)
+                    continue
+                heapq.heappop(self._memory_queue)
+                task_id, attempt, retries = job.task_id, job.attempt, job.retries
                 self._memory_pending.pop(task_id)
                 record = self._tasks.get(task_id)
                 if not self._has_memory_source(record) or record.attempt != attempt:
@@ -275,9 +308,9 @@ class TaskManager:
                     record.progress_detail["translationMemorySync"] = state
                     self._task_changed_locked(record)
                     changed = True
-                if state == "pending":
+                if state == "pending" and task_id not in self._memory_pending:
                     delay = MEMORY_RETRY_SECONDS[min(retries, len(MEMORY_RETRY_SECONDS) - 1)]
-                    self._memory_pending.setdefault(task_id, (attempt, time.monotonic() + delay, retries + 1))
+                    self._enqueue_memory_sync_locked(task_id, attempt, delay=delay, retries=retries + 1)
             if changed:
                 self._save_persistent_tasks()
 
@@ -308,6 +341,28 @@ class TaskManager:
     def _is_active(record):
         return record.status in {"queued", "running", "cancelling"} or record.recovery_state is not None
 
+    def _dashboard_page_locked(self, limit, boundary):
+        # Newer insertions usually fill the heap first. Even out-of-order imports
+        # need only one scan and at most one page of temporary history keys.
+        active = []
+        history = []
+        eligible = 0
+        for record in reversed(self._tasks.values()):
+            if self._is_active(record):
+                active.append(record)
+                continue
+            key = (record.created_at, record.task_id)
+            if boundary is not None and key >= boundary:
+                continue
+            eligible += 1
+            if len(history) < limit:
+                heapq.heappush(history, key)
+            elif key > history[0]:
+                heapq.heapreplace(history, key)
+        active.reverse()
+        page = [self._tasks[task_id] for _, task_id in sorted(history, reverse=True)]
+        return active, page, eligible > limit
+
     def list_tasks_page(self, *, limit=30, cursor=None, tracked=None):
         """Active work is never paged. History uses a stable (createdAt, id) boundary."""
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -330,12 +385,7 @@ class TaskManager:
                 if instance != self._server_instance_id:
                     raise ValueError("History cursor expired")
                 boundary = (created, task_id)
-            active = [record for record in self._tasks.values() if self._is_active(record)]
-            history = sorted((record for record in self._tasks.values() if not self._is_active(record)),
-                             key=lambda record: (record.created_at, record.task_id), reverse=True)
-            candidates = [record for record in history if boundary is None or (record.created_at, record.task_id) < boundary]
-            page = candidates[:limit]
-            more = len(candidates) > limit
+            active, page, more = self._dashboard_page_locked(limit, boundary)
             next_cursor = (base64.urlsafe_b64encode(json.dumps([self._server_instance_id, page[-1].created_at,
                            page[-1].task_id]).encode()).decode() if page else cursor or
                            base64.urlsafe_b64encode(json.dumps([self._server_instance_id, "", ""]).encode()).decode())
@@ -346,7 +396,7 @@ class TaskManager:
                     records[task_id] = self._tasks[task_id]
             return {**self.sync_metadata(), "scope": "dashboard", "tasks": [record.to_dict() for record in records.values()],
                     "visibleTaskIds": list(visible), "missingTaskIds": [value for value in tracked or [] if value not in self._tasks],
-                    "pagination": {"nextCursor": next_cursor, "hasMore": more, "totalHistory": len(history), "limit": limit}}
+                    "pagination": {"nextCursor": next_cursor, "hasMore": more, "totalHistory": len(self._tasks) - len(active), "limit": limit}}
 
     def task_store_health(self) -> dict[str, Any]:
         return {
@@ -881,17 +931,25 @@ class TaskManager:
         with self._lock:
             if task_id and task_id not in self._tasks:
                 return None
-            tasks = [safe_fields(r.to_dict()) for r in self._tasks.values() if not task_id or r.task_id == task_id][-2000:]
-            workspaces = {r.task_id: r.workspace_dir for r in self._tasks.values() if not task_id or r.task_id == task_id}
+            total = 1 if task_id else len(self._tasks)
+            if task_id:
+                task_records = [self._tasks[task_id]]
+            else:
+                task_records = list(islice(reversed(self._tasks.values()), DIAGNOSTIC_TASK_LIMIT))
+                task_records.reverse()
+            tasks = [safe_fields(record.to_dict()) for record in task_records]
+            workspaces = {record.task_id: record.workspace_dir for record in task_records[-DIAGNOSTIC_EVIDENCE_LIMIT:]}
             snapshot_events = self._snapshot_events.get(task_id) if task_id else next(iter(self._snapshot_events.values()), None)
         if snapshot_events:
             snapshot_events[1].clear(); snapshot_events[0].set()
             snapshot_events[1].wait(timeout=1.1)
         payload = self.diagnostics.export(task_id)
+        if total > len(tasks):
+            payload["truncated"] = True
         payload.update(tasks=tasks, queueBlocked=self._queue_blocked,
                        limitations=["Latest stack may be unavailable while native code holds the interpreter; saved snapshots are included."])
         from diagnostic_evidence import read_evidence, link_failures, bound_evidence, analyze
-        selected = tasks if task_id else tasks[-3:]
+        selected = tasks[-DIAGNOSTIC_EVIDENCE_LIMIT:]
         graphs = []
         graph_budget = (2 * 1024 * 1024) // max(1, len(selected))
         for task in selected:
@@ -909,7 +967,7 @@ class TaskManager:
                     elif graph['evidenceStatus'] == 'missing':
                         graph.update(evidenceStatus='unavailable', evidenceCode='writer_incomplete')
             graphs.append(bound_evidence(link_failures(task, graph), graph_budget))
-        payload['evidence'] = {'taskEvidence': graphs, 'omittedTasks': len(tasks) - len(selected)}
+        payload['evidence'] = {'taskEvidence': graphs, 'omittedTasks': total - len(selected)}
         payload['analysis'] = analyze(selected, payload['evidence'])
         # Keep the existing response budget; evidence takes priority over the log tail.
         records = payload.pop('records')
@@ -1077,18 +1135,18 @@ class TaskManager:
         record.overall_progress = min(99.0, record.overall_progress)
 
     def _task_changed_locked(self, record: TaskRecord) -> dict[str, Any]:
-        signature = (record.status, record.stage, record.stage_current, record.progress_detail.get("currentPage"), record.progress_detail.get("cancelPhase"), record.progress_detail.get("operation"))
-        if getattr(record, "_diagnostic_signature", None) != signature:
-            record._diagnostic_signature = signature
-            self.diagnostics.record("task_state", {
-                key: value for key, value in record.to_dict().items()
-                if key not in {"metrics", "failedParagraphs"}
-            })
         self._revision += 1
         record.server_instance_id = self._server_instance_id
         record.revision = self._revision
         record.updated_at = utc_now_iso()
         snapshot = record.to_dict()
+        signature = (record.status, record.stage, record.stage_current, record.progress_detail.get("currentPage"), record.progress_detail.get("cancelPhase"), record.progress_detail.get("operation"))
+        if getattr(record, "_diagnostic_signature", None) != signature:
+            record._diagnostic_signature = signature
+            self.diagnostics.record("task_state", {
+                key: value for key, value in snapshot.items()
+                if key not in {"metrics", "failedParagraphs"}
+            })
         self._publish_event_locked({"type": "task", "task": snapshot, **self.sync_metadata()})
         return snapshot
 
@@ -1126,7 +1184,7 @@ class TaskManager:
         except OSError:
             self._block_task_store("unreadable")
             return
-        except (ValueError, TypeError, KeyError, AttributeError):
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
             self._block_task_store("invalid", raw)
             return
 
@@ -1155,9 +1213,13 @@ class TaskManager:
 
     @classmethod
     def _decode_task_store(cls, raw: bytes) -> tuple[list[TaskRecord], dict[str, Any]]:
-        def invalid_constant(_value):
-            raise ValueError("Non-finite number in task store")
-        payload = json.loads(raw, parse_constant=invalid_constant)
+        def finite_float(value):
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("Non-finite number in task store")
+            return number
+
+        payload = json.loads(raw, parse_float=finite_float, parse_constant=finite_float)
         if (not isinstance(payload, dict) or payload.get("schemaVersion", 1) != 1
                 or not isinstance(payload.get("tasks"), list)
                 or not isinstance(payload.get("submissions", {}), dict)):
@@ -1185,7 +1247,11 @@ class TaskManager:
                         or any(not isinstance(output.get(key), str) or not output[key]
                                for key in ("output_path", "filename"))):
                     raise ValueError("Invalid result file record")
+            if not isinstance((row.get("metrics") or {}).get("stageDurations", {}), dict):
+                raise ValueError("Invalid task stage durations")
             timing = row.get("timing") or {}
+            if row.get("timing") is not None and not {"queueSeconds", "executionSeconds"} <= timing.keys():
+                raise ValueError("Incomplete task timing")
             for key in ("queueSeconds", "executionSeconds", "totalSeconds"):
                 value = timing.get(key, 0)
                 if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
@@ -1221,7 +1287,7 @@ class TaskManager:
         try:
             self._decode_task_store(self._persistence_path.with_suffix(".json.bak").read_bytes())
             self._backup_available = True
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
             self._backup_available = False
 
     def _save_persistent_tasks(self) -> None:
@@ -1232,16 +1298,14 @@ class TaskManager:
         if self._persistence_path is None:
             return
 
-        with self._lock:
-            records = copy.deepcopy([
-                self._record_to_persistence(record)
-                for record in self._tasks.values()
-            ])
-
-            submissions = copy.deepcopy(self._submissions)
-        payload = {"schemaVersion": 1, "tasks": records, "submissions": submissions}
         try:
             self.require_task_store()
+            with self._lock:
+                payload = copy.deepcopy({
+                    "schemaVersion": 1,
+                    "tasks": [self._record_to_persistence(record) for record in self._tasks.values()],
+                    "submissions": self._submissions,
+                })
             self._persistence_path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 previous = self._persistence_path.read_bytes()
@@ -1265,9 +1329,9 @@ class TaskManager:
             self._store_digest = hashlib.sha256(encoded).hexdigest()
             self._store_write_failed = False
             self._last_checkpoint = time.monotonic()
-        except OSError as exc:
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
             self._store_write_failed = True
-            LOGGER.warning("failed to save persisted tasks: %s", exc)
+            LOGGER.warning("failed to save persisted tasks: %s", type(exc).__name__)
             if strict:
                 if isinstance(exc, TaskStoreError):
                     raise

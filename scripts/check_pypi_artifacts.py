@@ -56,6 +56,7 @@ REQUIRED_RUNTIME_FILES = {
     "pdf2zh_pro/errors.py",
     "pdf2zh_pro/vendor-manifest.json",
     "babeldoc/format/pdf/new_parser/native_parse.py",
+    "babeldoc/format/pdf/document_il/backend/pdf_worker.py",
     "babeldoc/format/pdf/document_il/frontend/il_creater_active.py",
     "babeldoc/format/pdf/new_parser/runtime/_cmap_manifest_data.py",
     "babeldoc/format/pdf/new_parser/runtime/cmap_secure_loader.py",

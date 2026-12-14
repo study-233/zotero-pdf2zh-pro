@@ -103,6 +103,31 @@ function readerObject<T>(value: T): T {
 
 const pageCache = new WeakMap<PageDocument, Map<number, Promise<string[]>>>();
 
+async function extractPage(pdf: PageDocument, number: number) {
+    const page = await readerObject(pdf.getPage(number));
+    const content = await readerObject(readerObject(page).getTextContent());
+    return reconstructParagraphs(readerObject(content).items);
+}
+
+// Share one deadline across all readers of a pending page. A stalled PDF.js
+// bridge must not keep either the selection or its cached promise pending.
+async function readContextPage(pdf: PageDocument, number: number) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            extractPage(pdf, number),
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(
+                    () => reject(new Error("PDF page timeout")),
+                    1500,
+                );
+            }),
+        ]);
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+    }
+}
+
 export async function getSelectionContext(
     reader: _ZoteroTypes.ReaderInstance,
     page: number | undefined,
@@ -125,13 +150,7 @@ export async function getSelectionContext(
         const read = (number: number) => {
             let pending = cache.get(number);
             if (!pending) {
-                pending = (async () => {
-                    const value = await readerObject(pdf.getPage(number));
-                    const content = await readerObject(
-                        readerObject(value).getTextContent(),
-                    );
-                    return reconstructParagraphs(readerObject(content).items);
-                })();
+                pending = readContextPage(pdf, number);
                 cache.set(number, pending);
                 if (cache.size > 8) cache.delete(cache.keys().next().value!);
                 const requested = pending;
@@ -157,14 +176,8 @@ export async function getSelectionContext(
             page < pdf.numPages! &&
             (!range || range.last >= paragraphs.length - 1 - margin);
         const adjacent = async (number: number, tail: boolean) => {
-            let timer: ReturnType<typeof setTimeout> | undefined;
             try {
-                const result = await Promise.race([
-                    read(number),
-                    new Promise<string[]>((resolve) => {
-                        timer = setTimeout(() => resolve([]), 1500);
-                    }),
-                ]);
+                const result = await read(number);
                 // At most two paragraphs / 800 characters from either page edge.
                 const snippet = (
                     tail ? result.slice(-2) : result.slice(0, 2)
@@ -174,8 +187,6 @@ export async function getSelectionContext(
                 ).trim();
             } catch {
                 return "";
-            } finally {
-                if (timer !== undefined) clearTimeout(timer);
             }
         };
         const [previous, next] = await Promise.all([

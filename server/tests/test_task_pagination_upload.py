@@ -85,6 +85,22 @@ class TaskPaginationUploadTests(unittest.TestCase):
         self.assertFalse(page['pagination']['hasMore'])
         self.assertEqual(page['pagination']['totalHistory'], 0)
 
+    def test_dashboard_keeps_active_order_and_sorts_only_the_requested_history(self):
+        for task_id in ('d', 'a', 'f', 'b', 'e', 'c'):
+            self.add(task_id)
+        self.add('running', 'running')
+        self.add('waiting', 'queued')
+        self.add('paused', 'paused', recovery_state='queued')
+        cursor = None
+        for expected, more in ((['f', 'e'], True), (['d', 'c'], True), (['b', 'a'], False)):
+            with patch.object(self.manager, '_is_active', wraps=self.manager._is_active) as classify:
+                page = self.manager.list_tasks_page(limit=2, cursor=cursor)
+                self.assertEqual(classify.call_count, len(self.manager._tasks))
+            self.assertEqual(page['visibleTaskIds'], ['running', 'waiting', 'paused', *expected])
+            self.assertEqual(page['pagination']['hasMore'], more)
+            self.assertEqual(page['pagination']['totalHistory'], 6)
+            cursor = page['pagination']['nextCursor']
+
     def upload(self, pdf=b'%PDF-binary\x00\xff', **metadata):
         response = self.client.post('/tasks', data={
             'metadata': json.dumps({'fileName': '论文.pdf', 'outputModes': ['dual'], 'service': 'openai',

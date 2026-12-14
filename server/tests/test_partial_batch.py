@@ -8,7 +8,7 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from babeldoc.format.pdf.document_il.il_version_1 import (
     Document, Page, PdfCharacter, PdfParagraph, PdfParagraphComposition, PdfStyle,
@@ -52,6 +52,9 @@ class FixtureTranslator(BaseTranslator):
         self.respond = respond
 
     def do_translate(self, text, rate_limit_params=None):
+        if self.limits_each_attempt and rate_limit_params:
+            rate_limit_params["request_budget"].reserve()
+            rate_limit_params["on_attempt"]()
         self.requests.append(text)
         return self.respond(text)
 
@@ -114,6 +117,49 @@ class PartialBatchTests(unittest.TestCase):
             {"id": row["id"], "output": "缺少公式的译文" if row["id"] == 2 else translated(row["input"])}
             for row in json.loads(text)
         ])
+
+    def test_restart_batches_only_missing_rows_and_rebuilds_original_cache(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial), ExitStack() as stack:
+                directory = stack.enter_context(tempfile.TemporaryDirectory())
+                missing = (1, 3, 5)
+
+                def interrupted(text):
+                    if not text.startswith("["):
+                        raise RuntimeError("provider unavailable during repair")
+                    return json.dumps([{"id": row["id"], "output": translated(row["input"])}
+                                       for row in json.loads(text) if row["id"] not in missing])
+
+                ps, first, first_engine, _, run = self.fixture(stack, directory, interrupted)
+                sources = [p.unicode for p in ps]
+                run()
+                self.assertEqual(first.snapshot()[0]["failed"], 3)
+                original_key = first_engine.requests[0]
+                first.close()
+
+                def resume(text):
+                    if not text.startswith("["):
+                        return translated(text)
+                    return json.dumps([{"id": row["id"], "output": translated(row["input"])}
+                                       for row in reversed(json.loads(text)) if not partial or row["id"] != 1])
+
+                ps, second, engine, _, run = self.fixture(stack, directory, resume)
+                engine.limits_each_attempt = True
+                engine.cache = first_engine.cache
+                with patch.object(second, "attempt", wraps=second.attempt) as attempts:
+                    run()
+                self.assertEqual(len(engine.requests), 2 if partial else 1)
+                rows = json.loads(engine.requests[0])
+                self.assertEqual([row["input"] for row in rows], [sources[i] for i in missing])
+                self.assertEqual([row["id"] for row in rows], [0, 1, 2])
+                self.assertEqual([p.debug_id for p in attempts.call_args_list[0].args[0]],
+                                 [f"p-{i}" for i in missing])
+                if partial:
+                    self.assertEqual(engine.requests[1], sources[3])
+                self.assertEqual(second.snapshot()[0]["succeeded"], 6)
+                self.assertEqual([p.unicode for p in ps], [translated(source) for source in sources])
+                complete = json.loads(engine.cache.values[original_key])
+                self.assertEqual([row["output"] for row in complete], [translated(s) for s in sources])
 
     def test_one_bad_paragraph_only_adds_one_request_and_successes_restore(self):
         with ExitStack() as stack:

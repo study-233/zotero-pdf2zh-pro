@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -172,6 +173,9 @@ class BundleTests(unittest.TestCase):
             build(folder)
             manifest = json.loads((folder/'manifest.json').read_bytes())
             self.assertEqual(hashlib.sha256((folder/'service.zip').read_bytes()).hexdigest(), manifest['sha256'])
+            # The PDF writer launches this script by path, outside the import graph.
+            with zipfile.ZipFile(folder / 'service.zip') as archive:
+                self.assertIn('babeldoc/format/pdf/document_il/backend/pdf_worker.py', archive.namelist())
             self.assertEqual(set(manifest['platforms']), {'windows-x64','macos-arm64'})
             build(folder)
             self.assertEqual(json.loads((folder/'manifest.json').read_bytes()), manifest)

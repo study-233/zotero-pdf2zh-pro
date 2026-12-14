@@ -58,6 +58,7 @@ class TranslationMemory:
 
     def upsert(self, fingerprint, entries, *, target_lang="zh-CN", filename="", sync_marker=None):
         rows = []
+        language = target_lang.lower().replace("_", "-")
         for entry in entries:
             source = entry.get("source") or ""
             translation = entry.get("readingTranslation", entry.get("translation")) or ""
@@ -72,10 +73,11 @@ class TranslationMemory:
                 translation, replacements = re.subn(r"\{/?[vti]\d+\}|<[/]?[vti]\d+>", "⟦原排版内容⟧", translation)
                 incomplete = replacements > 0
             normalized = normalize_text(source)
-            if not normalized or not normalize_text(translation):
+            normalized_translation = normalize_text(translation)
+            if not normalized or not normalized_translation:
                 continue
-            rows.append((target_lang.lower().replace("_", "-"), entry["page"], str(entry.get("paragraphId") or ""),
-                         source, translation, normalized, normalize_text(translation),
+            rows.append((language, entry["page"], str(entry.get("paragraphId") or ""),
+                         source, translation, normalized, normalized_translation,
                          hashlib.sha256(normalized.encode()).hexdigest(), int(incomplete)))
         with closing(self.connect()) as db, db:
             db.execute("INSERT INTO documents(fingerprint, source_filename) VALUES (?, ?) "
@@ -88,13 +90,13 @@ class TranslationMemory:
                 ON CONFLICT(document_id, target_lang, page, paragraph_id, source_hash) DO UPDATE SET
                 translation=excluded.translation, normalized_translation=excluded.normalized_translation,
                 formatting_incomplete=excluded.formatting_incomplete
-            """, [(document_id, *row) for row in rows])
+            """, ((document_id, *row) for row in rows))
             if sync_marker is not None:
                 db.execute("INSERT OR REPLACE INTO recovery_sync VALUES (?, ?, ?, ?)",
                            (*sync_marker, fingerprint))
         return len(rows)
 
-    def lookup(self, fingerprint, text, *, page=None, side="source", target_lang=None):
+    def lookup(self, fingerprint, text, *, page=None, side="source", target_lang=None, exact_only=False):
         selected = normalize_text(text)
         if not selected:
             return {"status": "ok", "matched": False}
@@ -113,6 +115,8 @@ class TranslationMemory:
             row = db.execute(f"SELECT * FROM paragraphs WHERE {where} AND {exact} "
                              "ORDER BY (page=?) DESC, id DESC LIMIT 1",
                              (*args, *exact_args, page)).fetchone()
+            if row is None and exact_only:
+                return {"status": "ok", "matched": False}
             # Page-local containment first. instr treats %, _ and quotes literally.
             if row is None and page is not None:
                 row = db.execute(f"SELECT * FROM paragraphs WHERE {where} AND page=? AND instr({column}, ?) > 0 "

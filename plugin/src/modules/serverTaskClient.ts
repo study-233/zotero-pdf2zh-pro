@@ -41,30 +41,62 @@ export class ServerTaskClient {
                   }
                 : undefined,
         );
-        if (page && [404, 405].includes(response.status))
-            response = await diagnosticFetch(`${serverUrl}/tasks`);
+        const legacy = page && [404, 405].includes(response.status);
+        if (legacy) response = await diagnosticFetch(`${serverUrl}/tasks`);
         if (!response.ok) {
             throw await this.readError(response);
         }
 
         const payload = (await response.json()) as TaskListResponse;
-        if (!Array.isArray(payload.tasks)) {
+        if (
+            !Array.isArray(payload?.tasks) ||
+            (payload.status !== undefined && payload.status !== "ok") ||
+            (payload.revision !== undefined &&
+                (!Number.isSafeInteger(payload.revision) ||
+                    payload.revision < 0)) ||
+            (payload.serverInstanceId !== undefined &&
+                (typeof payload.serverInstanceId !== "string" ||
+                    !payload.serverInstanceId)) ||
+            (payload.scope !== undefined && payload.scope !== "dashboard") ||
+            (!payload.scope &&
+                (payload.pagination !== undefined ||
+                    payload.visibleTaskIds !== undefined ||
+                    payload.missingTaskIds !== undefined))
+        ) {
             throw new Error("服务器返回的任务列表格式不正确");
         }
+        const ids = new Set<string>();
+        for (const task of payload.tasks) {
+            if (
+                typeof task?.taskId !== "string" ||
+                !task.taskId ||
+                ids.has(task.taskId)
+            )
+                throw new Error("服务器返回的任务列表格式不正确");
+            ids.add(task.taskId);
+        }
+        // A full snapshot authorizes removal of absent records. Never treat
+        // an incomplete page as a full response, even on HTTP 200.
+        const tracked = new Set(page?.tracked);
         if (
-            payload.scope === "dashboard" &&
-            (!payload.pagination ||
-                typeof payload.pagination.hasMore !== "boolean" ||
-                !Number.isInteger(payload.pagination.totalHistory) ||
-                payload.pagination.totalHistory < 0 ||
-                !(
-                    payload.pagination.nextCursor === null ||
-                    typeof payload.pagination.nextCursor === "string"
-                ) ||
-                !Array.isArray(payload.visibleTaskIds) ||
-                !payload.visibleTaskIds.every((id) => typeof id === "string") ||
-                !Array.isArray(payload.missingTaskIds) ||
-                !payload.missingTaskIds.every((id) => typeof id === "string"))
+            (page && !legacy && payload.scope !== "dashboard") ||
+            (payload.scope === "dashboard" &&
+                (!payload.pagination ||
+                    typeof payload.pagination.hasMore !== "boolean" ||
+                    !Number.isInteger(payload.pagination.totalHistory) ||
+                    payload.pagination.totalHistory < 0 ||
+                    !(
+                        payload.pagination.nextCursor === null ||
+                        typeof payload.pagination.nextCursor === "string"
+                    ) ||
+                    (payload.pagination.hasMore &&
+                        !payload.pagination.nextCursor) ||
+                    !Array.isArray(payload.visibleTaskIds) ||
+                    !payload.visibleTaskIds.every((id) => ids.has(id)) ||
+                    !Array.isArray(payload.missingTaskIds) ||
+                    !payload.missingTaskIds.every(
+                        (id) => tracked.has(id) && !ids.has(id),
+                    )))
         )
             throw new Error("服务器返回的历史分页格式不正确");
         return {

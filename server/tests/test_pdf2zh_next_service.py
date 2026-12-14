@@ -190,7 +190,6 @@ class PDF2zhNextServiceTests(unittest.TestCase):
 
         with (
             TemporaryDirectory() as directory,
-            patch("pdf2zh_pro.pdf.Path.read_bytes", return_value=b"pdf"),
             patch("pdf2zh_pro.pdf.create_runtime_settings", return_value=object()),
             patch("pdf2zh_pro.pdf.create_babeldoc_config", return_value=config),
             patch(
@@ -204,6 +203,7 @@ class PDF2zhNextServiceTests(unittest.TestCase):
             ),
         ):
             payload["input_path"] = str(Path(directory) / "paper.pdf")
+            Path(payload["input_path"]).write_bytes(b"pdf")
             result = asyncio.run(
                 translate_pdf_with_callbacks(
                     payload,

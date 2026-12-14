@@ -1313,8 +1313,10 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
             const expandedMetricTaskIds = new Set();
             const taskCardViews = new Map();
             let emptyStateNode = null;
-            let pendingRenderTasks = null;
             let renderFrameId = null;
+            let batchBusy = false;
+            const pendingTasks = new Set();
+            let disposed = false;
             let submissionSignature;
 
             function t(key, args) {
@@ -1389,9 +1391,8 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                     api._initPromise.resolve();
                 }
                 if (api && api.onTasksChanged) {
-                    unsubscribeTasksChanged = api.onTasksChanged(() => {
-                        scheduleRender(api.getTasks());
-                    });
+                    unsubscribeTasksChanged =
+                        api.onTasksChanged(scheduleRender);
                 }
 
                 document
@@ -1407,37 +1408,20 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
 
                 document
                     .getElementById("retry-all-failed-btn")
-                    .addEventListener("click", async () => {
-                        await retryAllFailed();
-                    });
+                    .addEventListener("click", () => runBatch(retryAllFailed));
                 document
                     .getElementById("clear-failed-btn")
-                    .addEventListener("click", async () => {
-                        try {
-                            reportOperation(null);
-                            await api.clearFailedTasks();
-                            render(api.getTasks());
-                            void refresh();
-                        } catch (error) {
-                            reportOperation(error);
-                        }
-                    });
+                    .addEventListener("click", () =>
+                        runBatch(() => api.clearFailedTasks()),
+                    );
                 document
                     .getElementById("refresh-btn")
                     .addEventListener("click", () => void refresh());
                 document
                     .getElementById("resume-queue-btn")
-                    .addEventListener("click", async (event) => {
-                        event.currentTarget.disabled = true;
-                        reportOperation(null);
-                        try {
-                            await api.resumeTasks();
-                        } catch (error) {
-                            reportOperation(error);
-                        } finally {
-                            await refresh();
-                        }
-                    });
+                    .addEventListener("click", () =>
+                        runBatch(() => api.resumeTasks()),
+                    );
                 document
                     .getElementById("close-btn")
                     .addEventListener("click", () => window.close());
@@ -1462,6 +1446,7 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
             });
 
             window.addEventListener("unload", () => {
+                disposed = true;
                 if (renderFrameId !== null) {
                     window.cancelAnimationFrame(renderFrameId);
                     renderFrameId = null;
@@ -1476,20 +1461,17 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                 if (!api) return;
                 try {
                     await api.refreshTasks();
-                    scheduleRender(api.getTasks());
+                    scheduleRender();
                 } catch (error) {
                     reportOperation(error);
                 }
             }
 
-            function scheduleRender(tasks) {
-                pendingRenderTasks = tasks || [];
-                if (renderFrameId !== null) return;
+            function scheduleRender() {
+                if (disposed || renderFrameId !== null) return;
                 renderFrameId = window.requestAnimationFrame(() => {
                     renderFrameId = null;
-                    const latestTasks = pendingRenderTasks || [];
-                    pendingRenderTasks = null;
-                    render(latestTasks);
+                    render(api.getTasks());
                 });
             }
 
@@ -1596,7 +1578,6 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                 const view = {
                     task: null,
                     signature: null,
-                    pendingAction: null,
                 };
                 const card = document.createElement("div");
                 card.dataset.taskId = task.taskId;
@@ -1785,124 +1766,74 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                     }
                 });
                 footerActions.appendChild(exportButton);
-                const cancelButton = document.createElement("button");
-                cancelButton.className = "button danger";
-                cancelButton.textContent = t("cancel");
-                cancelButton.addEventListener("click", async () => {
-                    const currentTask = view.task;
-                    if (!canCancelTask(currentTask)) return;
-                    view.pendingAction = "cancel";
-                    cancelButton.disabled = true;
-                    reportOperation(null, actionNotice);
-                    try {
-                        await api.cancelTask(currentTask.taskId);
-                        view.pendingAction = null;
-                        await refresh();
-                    } catch (errorValue) {
-                        view.pendingAction = null;
-                        reportOperation(errorValue, actionNotice);
-                        cancelButton.disabled = false;
-                    }
-                });
-                footerActions.appendChild(cancelButton);
-
-                const retryButton = document.createElement("button");
-                retryButton.className = "button";
-                retryButton.addEventListener("click", async () => {
-                    const currentTask = view.task;
-                    if (!currentTask) return;
-                    view.pendingAction = "retry";
-                    retryButton.disabled = true;
-                    reportOperation(null, actionNotice);
-                    try {
-                        await api.retryTask(currentTask.taskId);
-                        view.pendingAction = null;
-                        render(api.getTasks());
-                    } catch (errorValue) {
-                        view.pendingAction = null;
-                        reportOperation(errorValue, actionNotice);
-                        retryButton.disabled = false;
-                    }
-                });
-                footerActions.appendChild(retryButton);
-
-                const resumeButton = document.createElement("button");
-                resumeButton.className = "button primary";
-                resumeButton.textContent = t("resume");
-                resumeButton.addEventListener("click", async () => {
-                    view.pendingAction = "resume";
-                    resumeButton.disabled = true;
-                    reportOperation(null, actionNotice);
-                    try {
-                        await api.resumeTask(view.task.taskId);
-                    } catch (error) {
-                        reportOperation(error, actionNotice);
-                    } finally {
-                        view.pendingAction = null;
-                        await refresh();
-                    }
-                });
-                footerActions.appendChild(resumeButton);
-
-                const memorySyncButton = document.createElement("button");
-                memorySyncButton.className = "button";
-                memorySyncButton.textContent = api.message(
-                    "task-memory-sync-retry",
+                function addAction(method, label, style = "", reload = false) {
+                    const button = document.createElement("button");
+                    button.className = style ? "button " + style : "button";
+                    button.textContent = label;
+                    button.addEventListener("click", async () => {
+                        if (
+                            !view.task ||
+                            pendingTasks.has(view.task.taskId) ||
+                            button.hidden ||
+                            button.disabled
+                        )
+                            return;
+                        const { taskId, importState, status } = view.task;
+                        pendingTasks.add(taskId);
+                        updateActionAvailability(view);
+                        renderFilterCounts(currentTasks);
+                        reportOperation(null, actionNotice);
+                        try {
+                            if (method === "retryTask")
+                                await api.retryTask(
+                                    taskId,
+                                    importState === "failed" &&
+                                        status !== "failed",
+                                );
+                            else await api[method](taskId);
+                        } catch (error) {
+                            if (!disposed) reportOperation(error, actionNotice);
+                        } finally {
+                            pendingTasks.delete(taskId);
+                            if (!disposed) {
+                                // Retire stale actions before the next click,
+                                // even when no data changed during the request.
+                                render(api.getTasks());
+                                const latest = taskCardViews.get(taskId);
+                                if (latest) updateActionAvailability(latest);
+                                if (reload) void refresh();
+                            }
+                        }
+                    });
+                    footerActions.appendChild(button);
+                    return button;
+                }
+                const cancelButton = addAction(
+                    "cancelTask",
+                    t("cancel"),
+                    "danger",
+                    true,
                 );
-                memorySyncButton.addEventListener("click", async () => {
-                    view.pendingAction = "memory-sync";
-                    memorySyncButton.disabled = true;
-                    reportOperation(null, actionNotice);
-                    try {
-                        await api.retryMemorySync(view.task.taskId);
-                    } catch (error) {
-                        reportOperation(error, actionNotice);
-                    } finally {
-                        view.pendingAction = null;
-                        await refresh();
-                    }
-                });
-                footerActions.appendChild(memorySyncButton);
-
-                const repairButton = document.createElement("button");
-                repairButton.className = "button primary";
-                repairButton.addEventListener("click", async () => {
-                    if (!view.task) return;
-                    view.pendingAction = "repair";
-                    repairButton.disabled = true;
-                    reportOperation(null, actionNotice);
-                    try {
-                        await api.repairTask(view.task.taskId);
-                        view.pendingAction = null;
-                        render(api.getTasks());
-                    } catch (errorValue) {
-                        view.pendingAction = null;
-                        repairButton.disabled = false;
-                        reportOperation(errorValue, actionNotice);
-                    }
-                });
-                footerActions.appendChild(repairButton);
-                const deleteButton = document.createElement("button");
-                deleteButton.className = "button";
-                deleteButton.textContent = t("delete");
-                deleteButton.addEventListener("click", async () => {
-                    const currentTask = view.task;
-                    if (!currentTask) return;
-                    view.pendingAction = "delete";
-                    deleteButton.disabled = true;
-                    reportOperation(null, actionNotice);
-                    try {
-                        await api.deleteTask(currentTask.taskId);
-                        view.pendingAction = null;
-                        render(api.getTasks());
-                        void refresh();
-                    } catch (errorValue) {
-                        view.pendingAction = null;
-                        reportOperation(errorValue, actionNotice);
-                        deleteButton.disabled = false;
-                    }
-                });
-                footerActions.appendChild(deleteButton);
+                const retryButton = addAction("retryTask", "");
+                const resumeButton = addAction(
+                    "resumeTask",
+                    t("resume"),
+                    "primary",
+                    true,
+                );
+                const memorySyncButton = addAction(
+                    "retryMemorySync",
+                    api.message("task-memory-sync-retry"),
+                    "",
+                    true,
+                );
+                const repairButton = addAction("repairTask", "", "primary");
+                const deleteButton = addAction(
+                    "deleteTask",
+                    t("delete"),
+                    "",
+                    true,
+                );
                 footer.appendChild(footerActions);
                 card.appendChild(footer);
 
@@ -2138,7 +2069,6 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                 updateMetricsToggle(view.metricsToggle, isExpanded);
 
                 setNodeHidden(view.cancelButton, !canCancelTask(task));
-                view.cancelButton.disabled = view.pendingAction === "cancel";
                 setTextContent(
                     view.retryButton,
                     task.importState === "failed" && task.status !== "failed"
@@ -2150,14 +2080,10 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                     view.resumeButton,
                     !task.canResume || !api.resumeTask,
                 );
-                view.resumeButton.disabled = view.pendingAction === "resume";
                 setNodeHidden(
                     view.memorySyncButton,
                     !task.canRetryMemorySync || !api.retryMemorySync,
                 );
-                view.memorySyncButton.disabled =
-                    view.pendingAction === "memory-sync";
-                view.retryButton.disabled = view.pendingAction === "retry";
                 setTextContent(
                     view.repairButton,
                     task.status === "completed"
@@ -2170,11 +2096,8 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                         !api.repairTask ||
                         Boolean(task.canResume),
                 );
-                view.repairButton.disabled = view.pendingAction === "repair";
                 setNodeHidden(view.deleteButton, !canDelete(task));
-                view.deleteButton.disabled =
-                    view.pendingAction === "delete" ||
-                    task.translationMemorySync === "pending";
+                updateActionAvailability(view);
                 setAttributeValue(
                     view.deleteButton,
                     "title",
@@ -2182,6 +2105,21 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                         ? t("memory-delete-wait")
                         : "",
                 );
+            }
+
+            function updateActionAvailability(view) {
+                const busy = pendingTasks.has(view.task.taskId);
+                view.cancelButton.disabled = busy;
+                view.resumeButton.disabled = busy || batchBusy;
+                view.memorySyncButton.disabled = busy;
+                view.retryButton.disabled = busy || batchBusy;
+                view.repairButton.disabled =
+                    busy || batchBusy || isImportingPartial(view.task);
+                view.deleteButton.disabled =
+                    busy ||
+                    batchBusy ||
+                    isImportingPartial(view.task) ||
+                    view.task.translationMemorySync === "pending";
             }
 
             function getTaskRenderSignature(task) {
@@ -2203,6 +2141,16 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                     task.qualitySummary,
                     task.failedParagraphs,
                     task.canRepair,
+                    task.canRetryMemorySync,
+                    task.canDownloadResult,
+                    task.resultFiles,
+                    task.effectiveConfiguration,
+                    task.requestedConfiguration,
+                    task.currentPage,
+                    task.completedPages,
+                    task.totalPages,
+                    task.cancelPhase,
+                    task.queueBlocked,
                     task.attempt,
                     task.createdAt,
                     task.updatedAt,
@@ -2290,14 +2238,24 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                     document.getElementById("filter-count-completed"),
                     stats.completed,
                 );
+                const busy = batchBusy || pendingTasks.size > 0;
                 document.getElementById("retry-all-failed-btn").disabled =
-                    stats.failed === 0 || !api;
+                    busy ||
+                    !api ||
+                    !tasks.some(
+                        (task) =>
+                            isFailedTask(task) && !isImportingPartial(task),
+                    );
                 document.getElementById("resume-queue-btn").disabled =
-                    !api?.resumeTasks || !tasks.some((task) => task.canResume);
-                document.getElementById("clear-failed-btn").disabled = !(
-                    api?.hasFailedTasks?.() ??
-                    tasks.some((task) => task.status === "failed")
-                );
+                    busy ||
+                    !api?.resumeTasks ||
+                    !tasks.some((task) => task.canResume);
+                document.getElementById("clear-failed-btn").disabled =
+                    busy ||
+                    !(
+                        api?.hasFailedTasks?.() ??
+                        tasks.some((task) => task.status === "failed")
+                    );
             }
 
             function renderFilterButtons() {
@@ -2331,27 +2289,30 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                 setAttributeValue(status, "title", state.detail || state.label);
             }
 
-            async function retryAllFailed() {
-                if (!api) return;
-                const retryButton = document.getElementById(
-                    "retry-all-failed-btn",
-                );
-                retryButton.disabled = true;
+            async function runBatch(action) {
+                if (!api || batchBusy || pendingTasks.size) return;
+                batchBusy = true;
+                taskCardViews.forEach(updateActionAvailability);
+                renderFilterCounts(currentTasks);
                 reportOperation(null);
                 try {
-                    if (typeof api.retryFailedTasks === "function") {
-                        await api.retryFailedTasks();
-                    } else {
-                        const failedTasks = currentTasks.filter(canRetry);
-                        for (const task of failedTasks) {
-                            await api.retryTask(task.taskId);
-                        }
-                    }
-                    render(api.getTasks());
-                    void refresh();
+                    await action();
                 } catch (error) {
-                    reportOperation(error);
-                    render(currentTasks);
+                    if (!disposed) reportOperation(error);
+                } finally {
+                    batchBusy = false;
+                    if (!disposed) {
+                        render(api.getTasks());
+                        taskCardViews.forEach(updateActionAvailability);
+                        void refresh();
+                    }
+                }
+            }
+
+            async function retryAllFailed() {
+                if (api.retryFailedTasks) return api.retryFailedTasks();
+                for (const task of currentTasks.filter(canRetry)) {
+                    await api.retryTask(task.taskId);
                 }
             }
 
@@ -2383,6 +2344,15 @@ href="chrome://zotero/skin/zotero.css" type="text/css"?>
                     (task.status === "incomplete" &&
                         task.canDownloadResult === true &&
                         Object.values(task.resultFiles || {}).some(Boolean))
+                );
+            }
+
+            function isImportingPartial(task) {
+                return (
+                    task.status === "incomplete" &&
+                    hasImportResult(task) &&
+                    (task.importState === "pending" ||
+                        task.importState === "importing")
                 );
             }
 

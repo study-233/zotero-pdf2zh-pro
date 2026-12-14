@@ -29,6 +29,11 @@ def diagnostic_worker(payload, cancel, emit):
     return SimpleNamespace(files={}, translation_summary=None, failed_paragraphs=[])
 
 
+def failed_worker(payload, cancel, emit):
+    emit('metrics', {'requests': {'attempts': 2, 'failed': 2}})
+    raise RuntimeError('provider unavailable')
+
+
 def blocked(payload,cancel,emit):
     if os.name!='nt': signal.signal(signal.SIGTERM,signal.SIG_IGN)
     emit('progress',{'type':'parse_detail','operation':'page_start','currentPage':1})
@@ -177,6 +182,18 @@ class RuntimeTests(unittest.TestCase):
         run_translation({},'probe',cancel_event=threading.Event(),progress_callback=lambda e:None,
             metrics_callback=metrics.append,runtime_callback=lambda e:None,store=DiagnosticStore(),
             identity={'taskId':'probe','attempt':1,'serverInstanceId':'test'},target=success)
-        self.assertEqual(metrics[-1]['requests']['total'],1)
+        self.assertEqual(metrics, [{'requests': {'total': 1, 'active': 0}}])
+
+    def test_worker_failure_flushes_final_metrics_and_request_summary(self):
+        metrics = []
+        store = DiagnosticStore()
+        with self.assertRaisesRegex(WorkerFailed, 'TRANSLATION_WORKER_ERROR'):
+            run_translation({}, 'probe', cancel_event=threading.Event(), progress_callback=lambda _: None,
+                metrics_callback=metrics.append, runtime_callback=lambda _: None, store=store,
+                identity={'taskId': 'probe', 'attempt': 1, 'serverInstanceId': 'test'}, target=failed_worker)
+        requests = {'attempts': 2, 'failed': 2}
+        self.assertEqual(metrics, [{'requests': requests}])
+        summaries = [row for row in store.memory if row['event'] == 'request_summary']
+        self.assertEqual(summaries[-1]['requests'], requests)
 
 if __name__=='__main__': unittest.main()

@@ -216,6 +216,9 @@ export function createSelectionView(
         get learning() {
             return learning;
         },
+        get controls() {
+            return controls;
+        },
         setControls(value: SelectionControls) {
             controls = value;
             popup.setControls(value);

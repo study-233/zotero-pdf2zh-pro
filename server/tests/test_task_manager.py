@@ -16,6 +16,61 @@ from observability import empty_metrics
 
 
 class TaskManagerTests(unittest.TestCase):
+    def test_memory_queue_keeps_fifo_and_skips_superseded_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = TaskManager(Path(tmp) / "tasks.json")
+            calls = []
+            for task_id in ("last", "first"):
+                manager._tasks[task_id] = TaskRecord(
+                    task_id, "input.pdf", "openai", ["dual"], {"id": task_id},
+                    Path(tmp), status="completed",
+                )
+
+            def sync(_path, payload, **kwargs):
+                calls.append(payload["id"])
+                if len(calls) == 1:
+                    raise OSError("busy")
+                if payload["id"] == "first":
+                    # A manual retry must supersede the delayed background retry.
+                    manager._schedule_memory_sync("last")
+
+            try:
+                with patch("task_manager.time") as clock, \
+                     patch("translation_memory.sync_recovery", side_effect=sync), \
+                     patch.object(manager._memory_condition, "wait", side_effect=AssertionError("stale retry")), \
+                     patch.object(manager, "_memory_worker", object()):
+                    clock.monotonic.return_value = 10
+                    manager._schedule_memory_sync("last")
+                    manager._schedule_memory_sync("first")
+                    manager._schedule_memory_sync("first")
+                    manager._sync_memories()
+                    self.assertIsNone(manager._memory_worker)
+                self.assertEqual(calls, ["last", "first", "last"])
+                self.assertEqual(manager.get_task("last")["translationMemorySync"], "synced")
+            finally:
+                manager.close()
+                manager.diagnostics.flush(timeout=2)
+
+    def test_global_diagnostics_bound_history_before_serialization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = TaskManager()
+            for index in range(2002):
+                task_id = f"task-{index}"
+                manager._tasks[task_id] = TaskRecord(
+                    task_id, "input.pdf", "openai", ["dual"], {}, Path(tmp), status="completed",
+                )
+            with patch.object(manager._tasks["task-0"], "to_dict") as omitted:
+                exported = manager.export_diagnostics()
+                omitted.assert_not_called()
+            self.assertTrue(exported["truncated"])
+            self.assertEqual(len(exported["tasks"]), 2000)
+            self.assertEqual(exported["tasks"][0]["taskId"], "task-2")
+            self.assertEqual(exported["tasks"][-1]["taskId"], "task-2001")
+            self.assertEqual(exported["evidence"]["omittedTasks"], 1999)
+            single = manager.export_diagnostics("task-0")
+            self.assertEqual([row["taskId"] for row in single["tasks"]], ["task-0"])
+            self.assertEqual(single["evidence"]["omittedTasks"], 0)
+
     def test_retry_and_repair_preserve_downloaded_glossary_snapshot(self):
         for repair in (False, True):
             with self.subTest(repair=repair), tempfile.TemporaryDirectory() as temp:

@@ -357,14 +357,15 @@ async def translate_pdf_with_callbacks(
     heartbeat_task: asyncio.Task | None = None
     translation_config: BabelDOCConfig | None = None
     recovery = None
-    from diagnostic_evidence import EvidenceLedger
-    evidence = EvidenceLedger(input_path.parent, job_id, (evidence_identity or {}).get('attempt', 1))
+    evidence = None
     evidence_status = 'failed'
-    from diagnostics import requested_configuration
-    evidence.execution(requestedConfiguration=requested_configuration(payload))
     translation_started = False
     finalize_started_at = None
     try:
+        from diagnostic_evidence import EvidenceLedger
+        from diagnostics import requested_configuration
+        evidence = EvidenceLedger(input_path.parent, job_id, (evidence_identity or {}).get('attempt', 1))
+        evidence.execution(requestedConfiguration=requested_configuration(payload))
         check_cancelled()
         previous_skip_text_checks = set_text_checks_skipped(skip_text_checks)
         progress_logger = ProgressLogger(job_id)
@@ -430,8 +431,10 @@ async def translate_pdf_with_callbacks(
             fingerprint_payload["glossary_policy_version"] = GLOSSARY_POLICY_VERSION
         review_policy = {"enabled": translation_config.semantic_review, "version": REVIEW_VERSION}
         fingerprint_payload["review_policy"] = review_policy
-        fingerprint = hashlib.sha256(input_path.read_bytes())
+        from babeldoc.format.pdf.preprocessing_cache import source_digest
+        fingerprint = source_digest(input_path, check_cancelled)
         source_hash = fingerprint.hexdigest()
+        translation_config.preprocessing_source_hash = source_hash
         fingerprint.update(json.dumps(fingerprint_payload, sort_keys=True).encode())
         recovery = TranslationRecovery(
             input_path.parent / "paragraph-recovery.sqlite3", fingerprint.hexdigest(), progress_callback,
@@ -617,10 +620,11 @@ async def translate_pdf_with_callbacks(
             finally:
                 try:
                     snapshot = metrics_collector.snapshot() if metrics_collector is not None else None
-                    health = evidence.close(evidence_status, recovery.snapshot()[0] if recovery is not None else None,
-                        request_summary={**snapshot['requests'], 'cacheHits': snapshot['localCache']['hits']} if snapshot is not None else None)
-                    if progress_callback is not None:
-                        progress_callback({'type': 'diagnostic_evidence', 'evidenceCollection': health})
+                    if evidence is not None:
+                        health = evidence.close(evidence_status, recovery.snapshot()[0] if recovery is not None else None,
+                            request_summary={**snapshot['requests'], 'cacheHits': snapshot['localCache']['hits']} if snapshot is not None else None)
+                        if progress_callback is not None:
+                            progress_callback({'type': 'diagnostic_evidence', 'evidenceCollection': health})
                 except Exception:
                     LOGGER.warning('diagnostic evidence finalization unavailable')
                 finally:

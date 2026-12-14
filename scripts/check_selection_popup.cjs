@@ -44,11 +44,12 @@ const dictionary = fs.readFileSync(path.join(root, "plugin/addon/content/diction
             window.preferences = {selectionDictionaryFallback:"youdao"};
             const cache = {
                 "../../package.json": { config: { addonID: "test", addonRef: "pdf2zhpro" } },
+                "./managedEngine": {ensureEngine:async()=>{}},
                 "./pdf2zhHelper": { PDF2zhHelperFactory: { getServerConfig: () => ({ serverUrl: "http://localhost:8890", sourceLang: "en", targetLang: "zh-CN", apiConfig: {model:"test"} }) } },
                 "../utils/prefs": {getPref: name => preferences[name] ?? (name === "selectionAutoDictionary" ? false : name === "selectionDictionary" ? imported ? "collins" : "ecdict" : "bing"), setPref: (name,value) => { preferences[name] = value; }},
                 "./profileStore": {loadProfiles:()=>[]},
                 "./llmApiManager": {profileLabel:p=>p.key},
-                "./selectionFavorites": {listFavorites:async()=>[],favoriteLibrary:()=>({type:"user"}),favoriteIdentity:()=>""},
+                "./selectionFavorites": {findFavoriteId:async()=>undefined,favoriteLibrary:()=>({type:"user"})},
                 "./sourcePosition": {},
                 "./sourceSentence": {},
                 "./sourceLookup": {clearSourceReturnControls(){},readSourceBinding: async()=>undefined},

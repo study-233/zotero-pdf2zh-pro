@@ -207,7 +207,7 @@ class TranslationCacheLifecycleTests(unittest.TestCase):
                 monitor = Mock()
                 with ExitStack() as patches:
                     for name in ('Document', 'check_metadata', 'MemoryMonitor',
-                                 'fix_cmap', 'add_metadata', 'migrate_toc'):
+                                 '_finalize_outputs', 'migrate_toc'):
                         patches.enter_context(patch.object(high_level, name))
                     patches.enter_context(patch.object(high_level, '_do_translate_single', side_effect=translate))
                     if error is not None:
