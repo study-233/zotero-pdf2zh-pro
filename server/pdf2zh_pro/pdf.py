@@ -9,6 +9,7 @@ import hashlib
 import shutil
 import threading
 import time
+from pdf2zh_pro.dual_text import prepare_input
 from pdf2zh_pro.types import TranslationOutputFile, TranslationResult, ValidationResult, DiagnosticMessage
 from pdf2zh_pro.errors import explain_service_error, diagnose_service_error
 from pdf2zh_pro.config import create_model_settings, SERVICE_FIELD_MAP, require_supported_service, build_service_detail
@@ -392,6 +393,10 @@ async def translate_pdf_with_callbacks(
             if metrics_collector is not None:
                 metrics_collector.record_stage("Initialization", time.monotonic() - initialization_started_at)
         translation_config.cancel_event = cancel_event
+        working_dir = getattr(translation_config, "working_dir", None)
+        prepared = prepare_input(input_path, working_dir, check_cancelled) if working_dir else None
+        if prepared is not None:
+            translation_config.input_file = prepared
         translation_config.diagnostic_callback = progress_callback
         from diagnostics import safe_fields
         effective_configuration = safe_fields({
@@ -424,6 +429,8 @@ async def translate_pdf_with_callbacks(
             fingerprint_payload["llm_api"].pop("reasoningMode")
         fingerprint_payload["body_input_version"] = BODY_INPUT_VERSION
         fingerprint_payload["parser_version"] = "babeldoc-native-0.6.4-v1"
+        if prepared is not None:
+            fingerprint_payload["parser_version"] += "-single-layer-v1"
         from pdf2zh_pro.glossary import GLOSSARY_POLICY_VERSION
         uses_glossary = bool(payload.get("glossary_entries")) or not payload.get("no_auto_extract_glossary", True)
         if uses_glossary:
