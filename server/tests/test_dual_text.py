@@ -4,6 +4,8 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pymupdf
 from fontTools.cffLib import FDArrayIndex, FDSelect, FontDict
@@ -11,6 +13,7 @@ from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 
 from babeldoc.pdfminer.high_level import extract_text
+from pdf2zh_pro import dual_text
 from pdf2zh_pro.dual_text import prepare_input
 
 
@@ -50,7 +53,8 @@ def cid_font(unknown):
     return data.getvalue()
 
 
-def paper(path, *, form=False, hidden=LINE, scan=False, mixed=False, drawing=False, unknown=False):
+def paper(path, *, form=False, hidden=LINE, scan=False, mixed=False, drawing=False,
+          unknown=False, anonymous=False, rows=6):
     def obj(spec, data=None):
         ref = doc.get_new_xref()
         doc.update_object(ref, f"<< {spec} >>")
@@ -60,22 +64,27 @@ def paper(path, *, form=False, hidden=LINE, scan=False, mixed=False, drawing=Fal
 
     with pymupdf.open() as doc:
         page = doc.new_page(width=420, height=300)
-        latin = page.insert_font(fontname="helv")
+        # Courier at 10 pt has the same advance as a 600-unit CID.
+        latin = page.insert_font(fontname="cour" if anonymous else "helv")
+        face = "ExampleSubset" if anonymous else "TimesNewRoman"
         stream = obj("/Subtype /CIDFontType0C", cid_font(unknown))
-        descriptor = obj(f"/Type/FontDescriptor /FontName/TimesNewRoman /Flags 4 "
+        descriptor = obj(f"/Type/FontDescriptor /FontName/{face} /Flags 4 "
                          f"/FontBBox [0 0 500 700] /Ascent 700 /Descent -200 /CapHeight 650 "
                          f"/ItalicAngle 0 /StemV 80 /FontFile3 {stream} 0 R")
-        child = obj(f"/Type/Font /Subtype/CIDFontType0 /BaseFont/TimesNewRoman "
+        child = obj(f"/Type/Font /Subtype/CIDFontType0 /BaseFont/{face} "
                     f"/CIDSystemInfo <</Registry(Adobe)/Ordering(Identity)/Supplement 0>> "
-                    f"/FontDescriptor {descriptor} 0 R /DW 500")
-        font = obj(f"/Type/Font /Subtype/Type0 /BaseFont/TimesNewRoman "
+                    f"/FontDescriptor {descriptor} 0 R /DW {600 if anonymous else 500}")
+        font = obj(f"/Type/Font /Subtype/Type0 /BaseFont/{face} "
                    f"/Encoding/Identity-H /DescendantFonts [{child} 0 R]")
         resources = f"/Font << /V {font} 0 R /F1 {latin} 0 R >>"
         codes = "".join(f"{ord(c)-29:04X}" for c in LINE)
-        body = f"BT /V 10 Tf 12 TL 20 245 Td " + f"<{codes}> Tj T* " * 6 + "ET\n"
+        body = f"BT /V 10 Tf 12 TL 20 245 Td " + f"<{codes}> Tj T* " * rows + "ET\n"
         if scan:
             body = "20 190 300 60 re f\n"
-        if form:
+        if anonymous:
+            body += "BT 3.0   Tr "
+            end = "Q\n"
+        elif form:
             ref = obj(f"/Type/XObject /Subtype/Form /BBox [0 0 420 300] /Resources <<{resources}>>",
                       body.encode())
             resources += f" /XObject << /Fm0 {ref} 0 R >>"
@@ -84,12 +93,12 @@ def paper(path, *, form=False, hidden=LINE, scan=False, mixed=False, drawing=Fal
         else:
             body += "1 0 0 1 0 0 cm\nBT\n3 Tr\n"
             end = "Q\n Q\n"
-        overlay = "/F1 10 Tf 12 TL 20 245 Td " + f"({hidden}) Tj T* " * 6 + "ET\n"
+        overlay = "/F1 10 Tf 12 TL 20 245 Td " + f"({hidden}) Tj T* " * rows + "ET\n"
         if drawing:
             overlay += "20 35 120 10 re f\nBT\nET\n"
         footer = "BT\n/F1 7 Tf\n20 15 Td (Footer) Tj ET\n"
         doc.xref_set_key(page.xref, "Resources", f"<< {resources} >>")
-        page.set_contents(obj("", ("q\n q\n" + body + overlay + end + footer).encode()))
+        page.set_contents(obj("", (("q\n" if anonymous else "q\n q\n") + body + overlay + end + footer).encode()))
         if mixed:
             doc.new_page().insert_text((24, 40), "Ordinary page")
         doc.save(path)
@@ -124,13 +133,10 @@ class DuplicateTextTests(unittest.TestCase):
                     self.assertFalse(any(s["type"] == 3 for s in after[0].get_texttrace()))
                 self.assertIsNone(prepare_input(result, self.root, lambda: None))
 
-    def test_keep_original_if_any_page_is_unsafe(self):
+    def test_keep_original_for_scans_and_unrelated_text(self):
         cases = [
             {"scan": True},
-            {"unknown": True},
-            {"mixed": True},
             {"hidden": LINE[::-1]},
-            {"drawing": True},
         ]
         for index, case in enumerate(cases):
             with self.subTest(**case):
@@ -140,6 +146,73 @@ class DuplicateTextTests(unittest.TestCase):
                 job.mkdir()
                 self.assertIsNone(prepare_input(self.source, job, lambda: None))
                 self.assertEqual(self.source.read_bytes(), contents)
+
+    def test_single_restore_and_anonymous_subset(self):
+        paper(self.source, anonymous=True)
+        result = prepare_input(self.source, self.root, lambda: None)
+        self.assertIsNotNone(result)
+        text = extract_text(str(result))
+        self.assertNotIn("(cid:", text)
+        self.assertEqual(text.count("quick"), 6)
+        self.assertEqual(text.count("Footer"), 1)
+
+    def test_repair_preserves_drawings_and_unaffected_pages(self):
+        # An unused CID in the font must not invalidate the decoded text.
+        paper(self.source, mixed=True, drawing=True, unknown=True)
+        original = self.source.read_bytes()
+        result = prepare_input(self.source, self.root, lambda: None)
+        self.assertIsNotNone(result)
+        self.assertEqual(self.source.read_bytes(), original)
+        with pymupdf.open(self.source) as before, pymupdf.open(result) as after:
+            self.assertEqual(len(after), 2)
+            self.assertEqual(after[0].get_text().count("quick"), 6)
+            self.assertEqual(after[1].get_text(), before[1].get_text())
+            for left, right in zip(before, after):
+                self.assertEqual(left.get_pixmap().digest, right.get_pixmap().digest)
+
+    def test_nested_form_overlay(self):
+        paper(self.source)
+        wrapped = self.root / "wrapped.pdf"
+        with pymupdf.open(self.source) as inner, pymupdf.open() as outer:
+            page = outer.new_page(width=420, height=300)
+            page.show_pdf_page(page.rect, inner, 0)
+            outer.save(wrapped)
+        result = prepare_input(wrapped, self.root, lambda: None)
+        self.assertIsNotNone(result)
+        self.assertEqual(extract_text(str(result)).count("quick"), 6)
+
+    def test_high_confidence_overlay_stops_before_translation_if_mapping_fails(self):
+        paper(self.source, anonymous=True, rows=9)
+        original = self.source.read_bytes()
+        with patch.object(dual_text, "_restore_fonts", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "翻译前停止"):
+                prepare_input(self.source, self.root, lambda: None)
+        self.assertEqual(self.source.read_bytes(), original)
+
+    def test_output_guard_distinguishes_parallel_columns_from_overprinting(self):
+        from pdf2zh_pro.pdf import collect_output_files
+
+        out = self.root / "out"
+        out.mkdir()
+        for offset in (180, 0):
+            with pymupdf.open() as doc:
+                page = doc.new_page()
+                for y in range(50, 150, 20):
+                    page.insert_text((40, y), "中文译文测试内容", fontname="china-s")
+                    page.insert_text((40 + offset, y), "Original text here")
+                doc.save(self.source)
+            result = SimpleNamespace(dual_pdf_path=self.source)
+
+            def collect():
+                return collect_output_files(result, out, ["dual"], "input.pdf",
+                                            lambda path: dual_text.check_output(path, lambda: None))
+
+            if offset:
+                self.assertTrue(collect()["dual"].output_path.is_file())
+            else:
+                with self.assertRaisesRegex(RuntimeError, "第 1 页"):
+                    collect()
+                self.assertTrue(self.source.exists())
 
     def test_ordinary_document_does_not_create_a_copy(self):
         with pymupdf.open() as doc:

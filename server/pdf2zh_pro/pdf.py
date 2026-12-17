@@ -9,7 +9,7 @@ import hashlib
 import shutil
 import threading
 import time
-from pdf2zh_pro.dual_text import prepare_input
+from pdf2zh_pro.dual_text import check_output, prepare_input
 from pdf2zh_pro.types import TranslationOutputFile, TranslationResult, ValidationResult, DiagnosticMessage
 from pdf2zh_pro.errors import explain_service_error, diagnose_service_error
 from pdf2zh_pro.config import create_model_settings, SERVICE_FIELD_MAP, require_supported_service, build_service_detail
@@ -285,6 +285,7 @@ def collect_output_files(
     output_dir: Path,
     requested_output_modes: list[str],
     input_name: str,
+    validate_output: Callable[[Path], None] | None = None,
 ) -> dict[str, TranslationOutputFile]:
     candidates = {
         "mono": getattr(translate_result, "mono_pdf_path", None),
@@ -302,6 +303,9 @@ def collect_output_files(
         resolved_path = resolve_output_path(selected_path, output_dir)
         if not resolved_path.exists():
             raise FileNotFoundError(f"Translated PDF not found: {resolved_path}")
+
+        if validate_output is not None:
+            validate_output(resolved_path)
 
         persistent_path = output_dir / resolved_path.name
         if resolved_path != persistent_path:
@@ -430,7 +434,7 @@ async def translate_pdf_with_callbacks(
         fingerprint_payload["body_input_version"] = BODY_INPUT_VERSION
         fingerprint_payload["parser_version"] = "babeldoc-native-0.6.4-v1"
         if prepared is not None:
-            fingerprint_payload["parser_version"] += "-single-layer-v1"
+            fingerprint_payload["parser_version"] += "-single-layer-v2"
         from pdf2zh_pro.glossary import GLOSSARY_POLICY_VERSION
         uses_glossary = bool(payload.get("glossary_entries")) or not payload.get("no_auto_extract_glossary", True)
         if uses_glossary:
@@ -557,11 +561,13 @@ async def translate_pdf_with_callbacks(
         check_cancelled()
         finalize_started_at = time.monotonic()
         if result is not None:
+            check_chinese = str(payload.get("target_lang", "zh-CN")).lower().startswith("zh")
             files = collect_output_files(
                 result,
                 output_dir,
                 output_modes,
                 input_path.name,
+                (lambda path: check_output(path, check_cancelled)) if check_chinese else None,
             )
             LOGGER.info(
                 "[%s] output ready: %s",
