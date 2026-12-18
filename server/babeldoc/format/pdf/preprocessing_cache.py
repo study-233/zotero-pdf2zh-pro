@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 # Bump when preprocessing semantics or the IR schema change. The recovery
 # fingerprint additionally binds the checkpoint to the document and settings.
-VERSION = 1
+VERSION = 2
 _SETTINGS = (
     "pages", "page_ranges", "lang_in", "lang_out", "primary_font_family", "formular_font_pattern",
     "formular_char_pattern", "split_short_lines", "short_line_split_factor",
