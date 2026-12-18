@@ -292,7 +292,7 @@ class CurveRenderUnit(RenderUnit):
         super().__init__(render_order, sub_render_order, curve.xobj_id)
         self.curve = curve
 
-    def render(self, draw_op: BitStream, context: "RenderContext") -> None:
+    def render(self, draw_op: BitStream, context: "RenderContext", *, following=()) -> None:
         curve = self.curve
         draw_op.append(b"q n ")
 
@@ -325,6 +325,13 @@ class CurveRenderUnit(RenderUnit):
             draw_op.append(b" Q\n")
             return
 
+        self._render_path(draw_op)
+        for unit in following:
+            unit._render_path(draw_op)
+        draw_op.append(b"Q\n")
+
+    def _render_path(self, draw_op: BitStream) -> None:
+        curve = self.curve
         draw_op.append(b" ")
         path_op = BitStream(b" ")
 
@@ -356,7 +363,7 @@ class CurveRenderUnit(RenderUnit):
 
         # final_op = b' B '
 
-        draw_op.append(b" n Q\n")
+        draw_op.append(b" n ")
 
     def _append_original_primitive_path(self, path_op: BitStream) -> bool:
         primitive = self.curve.pdf_original_path_primitive
@@ -933,15 +940,24 @@ class PDFCreater:
         # Sort render units by (render_order, sub_render_order)
         sorted_units = sorted(render_units, key=lambda unit: unit.get_sort_key())
 
-        for unit in sorted_units:
-            # Determine which draw_op to use based on xobj_id
-            if unit.xobj_id in xobj_draw_ops:
-                draw_op = xobj_draw_ops[unit.xobj_id]
-            else:
-                draw_op = page_op
+        def curve_state(unit):
+            if not isinstance(unit, CurveRenderUnit) or unit.curve.passthrough_paint:
+                return None
+            curve = unit.curve
+            state = str(curve.graphic_state.passthrough_per_char_instruction)
+            if " W" in state:
+                return None
+            return unit.xobj_id, curve.ctm, curve.relocation_transform, state
 
-            # Render the unit
-            unit.render(draw_op, context)
+        # Scatter plots can contain thousands of consecutive marks. Share only
+        # their graphics state, never their paths, paint operations or order.
+        for state, units in itertools.groupby(sorted_units, key=curve_state):
+            if state is None:
+                for unit in units:
+                    unit.render(xobj_draw_ops.get(unit.xobj_id, page_op), context)
+            else:
+                first = next(units)
+                first.render(xobj_draw_ops.get(first.xobj_id, page_op), context, following=units)
 
     def get_available_font_list(self, pdf, page):
         page_xref_id = pdf[page.page_number].xref
