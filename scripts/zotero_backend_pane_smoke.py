@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+import time
 import zipfile
 
 from workspace import ROOT, Workspace
@@ -101,11 +102,28 @@ async function run(rootURI){
     }catch(e){result.error=String(e);result.stack=e.stack;}
     finally{
         Services.obs.removeObserver(observer,"http-on-modify-request");
-        await IOUtils.writeUTF8(PathUtils.join(REPORT,LANG+".json"),JSON.stringify(result,null,2));
+        const receipt=PathUtils.join(REPORT,LANG+".json");
+        await IOUtils.writeUTF8(receipt,JSON.stringify(result,null,2),{tmpPath:receipt+".tmp"});
         Services.startup.quit(Ci.nsIAppStartup.eAttemptQuit);
     }
 }
 """
+
+
+def read_pane_result(receipt, deadline):
+    # A Windows launcher can return success before the browser writes the result.
+    while True:
+        try:
+            result = json.loads(receipt.read_bytes())
+        except FileNotFoundError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'No Zotero pane receipt for {receipt.stem} before deadline') from None
+            time.sleep(min(0.2, remaining))
+            continue
+        if result['passed'] is not True:
+            raise RuntimeError(result)
+        return result
 
 
 def run(work, report, xpi):
@@ -143,11 +161,12 @@ def run(work, report, xpi):
             if os.name=='nt':
                 check_windows_zotero(cmd[0], extensions)
                 cmd.append('-wait-for-browser')
+            timeout = 105
+            deadline = time.monotonic() + timeout
             with (report/(locale+'.log')).open('w') as log:
                 subprocess.run([*cmd,'-no-remote','-profile',profile,'--dataDir',library],env={**os.environ,'MOZ_NO_REMOTE':'1'},
-                               stdout=log,stderr=subprocess.STDOUT,timeout=105,check=True)
-            result=json.loads((report/(locale+'.json')).read_bytes())
-            if not result['passed']:raise RuntimeError(result)
+                               stdout=log,stderr=subprocess.STDOUT,timeout=timeout,check=True)
+            result = read_pane_result(report / (locale + '.json'), deadline)
             print(locale,result['checks'],flush=True)
     finally:
         host.shutdown()

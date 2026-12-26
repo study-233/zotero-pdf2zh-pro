@@ -233,6 +233,10 @@ jobs:
           Expand-Archive $archive $folder
           $env:ZOTERO_BIN = (Get-ChildItem $folder -Filter zotero.exe -Recurse -File | Select-Object -First 1).FullName
           if (-not $env:ZOTERO_BIN) { throw 'Zotero executable missing' }
+          # Keep this disposable host on the verified version across all three launches.
+          $distribution = Join-Path (Split-Path $env:ZOTERO_BIN) 'distribution'
+          New-Item -ItemType Directory -Force -Path $distribution | Out-Null
+          Set-Content -Path (Join-Path $distribution 'policies.json') -Encoding utf8NoBOM -Value '{"policies":{"DisableAppUpdate":true}}'
           python scripts/zotero_engine_smoke.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/zotero_backend_pane_smoke.py

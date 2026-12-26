@@ -3,9 +3,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from zotero_acceptance import check_windows_zotero
+from zotero_backend_pane_smoke import read_pane_result
 
 
 class WindowsZoteroTests(unittest.TestCase):
@@ -50,3 +52,33 @@ class WindowsZoteroTests(unittest.TestCase):
         for version in ('10.1', '7.0.12'):
             with self.assertRaises(RuntimeError):
                 self.check(version)
+
+
+class PaneReceiptTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.receipt = Path(tmp.name) / 'zh-CN.json'
+
+    def read(self):
+        return read_pane_result(self.receipt, deadline=105)
+
+    def test_receipt_can_arrive_after_launcher_exit(self):
+        def publish(_):
+            self.receipt.write_text('{"passed": true, "checks": ["layout"]}')
+
+        with patch('time.monotonic', return_value=104), patch('time.sleep', side_effect=publish):
+            self.assertEqual(self.read()['checks'], ['layout'])
+
+    def test_no_receipt_fails_at_original_deadline(self):
+        with patch('time.monotonic', return_value=105):
+            with self.assertRaisesRegex(TimeoutError, 'zh-CN'):
+                self.read()
+
+    def test_failed_or_malformed_receipt_is_not_retried(self):
+        self.receipt.write_text('{"passed":false,"error":"layout"}')
+        with self.assertRaisesRegex(RuntimeError, 'layout'):
+            self.read()
+        self.receipt.write_text('invalid')
+        with self.assertRaises(json.JSONDecodeError):
+            self.read()
