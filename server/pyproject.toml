@@ -33,7 +33,6 @@ dependencies = [
     "onnxruntime>=1.16.1",
     "openai>=2.32.0,<3",
     "opencv-python-headless>=4.10.0.84",
-    "orjson>=3.10.14",
     "peewee>=3.17.8",
     "pillow>=13.0.0,<14",
     "psutil>=7.0.0",
@@ -60,7 +59,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pypdf>=6.21.2,<7"]
+dev = ["pypdf>=7.2.0,<8"]
 
 [project.scripts]
 zotero-pdf2zh-pro = "service_launcher:main"

@@ -52,6 +52,7 @@ jobs:
           uv run --no-project python scripts/generate_diagnostic_contract.py --check
           uv run --no-project python -m unittest discover -s scripts -p 'test_diagnostic_contract.py'
           uv run --no-project python -m unittest discover -s scripts -p 'test_managed_engine.py'
+          uv run --no-project python -m unittest discover -s scripts -p 'test_zotero_acceptance.py'
 
       - name: Test Homebrew upgrade and recovery
         run: uv run --no-project python -m unittest discover -s scripts -p 'test_homebrew_update.py'
@@ -169,6 +170,7 @@ jobs:
           uv run --locked python -m unittest discover -s tests -p test_recovery_storage.py
 
   windows-xpi-engine:
+    name: windows-xpi-engine (${{ matrix.runner }}, ${{ matrix.zotero }}, ${{ matrix.abi }})
     strategy:
       fail-fast: false
       matrix:
@@ -176,9 +178,11 @@ jobs:
           - runner: windows-latest
             zotero: win-x64-zip
             abi: x86_64
+            sha256: 4775531feab0c6fdff944d4c17d60f5f7a965142d6845c1133d0c8a6d95dfd8e
           - runner: windows-11-arm
             zotero: win-arm64-zip
             abi: aarch64
+            sha256: 54b016c4f2f27dabc7fd8f6692371c6680549552df175b200633acd59c85ebe8
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     env:
@@ -212,14 +216,27 @@ jobs:
         env:
           ZOTERO_EXPECTED_ABI: ${{ matrix.abi }}
           ZOTERO_PLATFORM: ${{ matrix.zotero }}
+          # Stable Zotero enforces strict_max_version on both the plugin and test harness.
+          ZOTERO_VERSION: '10.0.10'
+          ZOTERO_SHA256: ${{ matrix.sha256 }}
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'zotero.zip'
           $folder = Join-Path $env:RUNNER_TEMP 'zotero'
-          Invoke-WebRequest "https://www.zotero.org/download/client/dl?channel=release&platform=$env:ZOTERO_PLATFORM" -OutFile $archive
+          $platform = $env:ZOTERO_PLATFORM -replace '-zip$', ''
+          $version = $env:ZOTERO_VERSION
+          Write-Host "Testing Zotero $version ($platform)"
+          Invoke-WebRequest "https://download.zotero.org/client/release/$version/Zotero-${version}_${platform}.zip" -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $env:ZOTERO_SHA256) {
+            throw "Unexpected Zotero $version archive digest for $platform"
+          }
           Expand-Archive $archive $folder
           $env:ZOTERO_BIN = (Get-ChildItem $folder -Filter zotero.exe -Recurse -File | Select-Object -First 1).FullName
           if (-not $env:ZOTERO_BIN) { throw 'Zotero executable missing' }
+          # Keep this disposable host on the verified version across all three launches.
+          $distribution = Join-Path (Split-Path $env:ZOTERO_BIN) 'distribution'
+          New-Item -ItemType Directory -Force -Path $distribution | Out-Null
+          Set-Content -Path (Join-Path $distribution 'policies.json') -Encoding utf8NoBOM -Value '{"policies":{"DisableAppUpdate":true}}'
           python scripts/zotero_engine_smoke.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/zotero_backend_pane_smoke.py

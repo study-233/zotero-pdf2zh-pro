@@ -1,5 +1,6 @@
 """Task-local checkpoint of the immutable IR before term extraction/translation."""
 import hashlib
+import json
 import logging
 from dataclasses import fields, is_dataclass
 from functools import lru_cache
@@ -7,11 +8,10 @@ from pathlib import Path
 from typing import get_args, get_origin
 from zipfile import ZIP_DEFLATED, ZipFile
 
-import orjson
 import pymupdf
 
 from babeldoc.format.pdf.document_il import il_version_1
-from babeldoc.format.pdf.document_il.xml_converter import _orjson_default
+from babeldoc.format.pdf.document_il.xml_converter import document_json_default
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,22 @@ _OCR_FLAGS = (
     "ocr_workaround", "skip_scanned_detection", "disable_rich_text_translate",
     "remove_non_formula_lines",
 )
+
+
+def _encode(value) -> bytes:
+    # The compact UTF-8 encoding also determines the split-part cache key.
+    return json.dumps(
+        value, ensure_ascii=False, allow_nan=False, separators=(",", ":"), default=document_json_default
+    ).encode("utf-8")
+
+
+def _reject_constant(token):
+    # Python accepts NaN and Infinity by default, but neither is valid checkpoint JSON.
+    raise ValueError(f"Invalid JSON number: {token}")
+
+
+def _decode(data: bytes):
+    return json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
 
 
 @lru_cache(maxsize=None)
@@ -63,7 +79,7 @@ class PreprocessingCache:
             return
         source_key = getattr(config, "preprocessing_source_key", None)
         source_hash = hashlib.sha256(
-            orjson.dumps(source_key) if source_key is not None else Path(config.input_file).read_bytes()
+            _encode(source_key) if source_key is not None else Path(config.input_file).read_bytes()
         ).hexdigest()
         self.path = recovery.path.parent / f"preprocessing-{source_hash[:16]}.zip"
         settings = {name: getattr(config, name) for name in _SETTINGS}
@@ -74,7 +90,7 @@ class PreprocessingCache:
             else "babeldoc.docvision.doclayout.OnnxModel"
         )
         settings["auto_ocr"] = config.shared_context_cross_split_part.auto_enabled_ocr_workaround
-        self.identity = orjson.loads(orjson.dumps(
+        self.identity = _decode(_encode(
             [VERSION, pymupdf.VersionBind, source_hash, recovery.fingerprint, settings]
         ))
         context = config.shared_context_cross_split_part
@@ -89,11 +105,11 @@ class PreprocessingCache:
             return None
         try:
             with ZipFile(self.path) as archive:
-                metadata = orjson.loads(archive.read("metadata.json"))
+                metadata = _decode(archive.read("metadata.json"))
                 if metadata["identity"] != self.identity:
                     self.config.report_parse_progress("preprocessing_cache_miss", force=True)
                     return None
-                document = _restore(il_version_1.Document, orjson.loads(archive.read("document.json")))
+                document = _restore(il_version_1.Document, _decode(archive.read("document.json")))
                 pdf_bytes = archive.read("input.pdf")
             media_boxes = {int(key): value for key, value in metadata["media_boxes"].items()}
             flags = metadata["ocr_flags"]
@@ -146,8 +162,8 @@ class PreprocessingCache:
                 ],
             }
             with ZipFile(temporary, "w", compression=ZIP_DEFLATED, compresslevel=1) as archive:
-                archive.writestr("metadata.json", orjson.dumps(metadata, option=orjson.OPT_NON_STR_KEYS))
-                archive.writestr("document.json", orjson.dumps(document, default=_orjson_default))
+                archive.writestr("metadata.json", _encode(metadata))
+                archive.writestr("document.json", _encode(document))
                 archive.write(prepared_path, "input.pdf")
             self.config.raise_if_cancelled()
             temporary.replace(self.path)
