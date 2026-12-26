@@ -1,0 +1,52 @@
+"""Check compatibility before waiting for a receipt from an unloaded smoke XPI."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import zipfile
+
+from zotero_acceptance import check_windows_zotero
+
+
+class WindowsZoteroTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.binary = root / 'Zotero Win' / 'zotero.exe'
+        self.ini = self.binary.parent / 'app' / 'application.ini'
+        self.ini.parent.mkdir(parents=True)
+        self.extensions = root / 'extensions'
+        self.extensions.mkdir()
+        self.install('plugin', '10.0.*')
+        self.install('smoke', '10.0.*')
+
+    def install(self, name, maximum):
+        limits = {'strict_min_version': '8.0', 'strict_max_version': maximum}
+        with zipfile.ZipFile(self.extensions / f'{name}.xpi', 'w') as archive:
+            archive.writestr('manifest.json', json.dumps({'applications': {'zotero': limits}}))
+
+    def check(self, version):
+        self.ini.write_text(f'[App]\nVersion={version}\n', encoding='utf-8')
+        check_windows_zotero(self.binary, self.extensions)
+
+    def test_supported_stable_clients(self):
+        for version in ('8.0', '9.0.11', '10.0.10'):
+            self.check(version)
+
+    def test_rejects_unloadable_plugin_before_launch(self):
+        self.install('smoke', '11.*')
+        with self.assertRaisesRegex(RuntimeError, r'11\.0.*plugin\.xpi'):
+            self.check('11.0')
+
+    def test_rejects_unloadable_harness_even_if_plugin_supports_host(self):
+        self.install('plugin', '11.*')
+        with self.assertRaisesRegex(RuntimeError, r'11\.0.*smoke\.xpi'):
+            self.check('11.0')
+        self.install('smoke', '11.*')
+        self.check('11.0')
+
+    def test_respects_minor_and_lower_bounds(self):
+        for version in ('10.1', '7.0.12'):
+            with self.assertRaises(RuntimeError):
+                self.check(version)

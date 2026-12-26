@@ -1,16 +1,39 @@
-"""Run the three native macOS Zotero acceptance suites against the current checkout."""
+"""Shared Zotero profile helpers and the native macOS acceptance runner."""
+import configparser
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import zipfile
 
 from workspace import ROOT
 
 
 ZOTERO = Path("/Applications/Zotero.app/Contents/MacOS/zotero")
 SUITES = ("zotero_import_smoke.py", "zotero_upload_smoke.py", "zotero_reliability_smoke.py")
+
+
+def check_windows_zotero(binary, extensions):
+    """Check stable Windows builds against the actual XPIs before waiting for their receipts."""
+    ini = configparser.ConfigParser(interpolation=None)
+    with (Path(binary).parent / "app" / "application.ini").open(encoding="utf-8-sig") as stream:
+        ini.read_file(stream)
+    version = ini["App"]["Version"]
+    print(f"Windows Zotero {version}", flush=True)
+    actual = tuple(map(int, version.split(".")))
+    for xpi in sorted(extensions.glob("*.xpi")):
+        with zipfile.ZipFile(xpi) as archive:
+            limits = json.loads(archive.read("manifest.json"))["applications"]["zotero"]
+        minimum = limits["strict_min_version"]
+        maximum = limits["strict_max_version"]
+        lower = tuple(map(int, minimum.split(".")))
+        upper = tuple(map(int, maximum.removesuffix(".*").split(".")))
+        # 10.0.* includes 10.0.10, but excludes 10.1. Compare components numerically.
+        candidate = actual[:len(upper)] if maximum.endswith(".*") else actual
+        if actual < lower or candidate > upper:
+            raise RuntimeError(f"Zotero {version} cannot load {xpi.name} (requires {minimum} to {maximum})")
 
 
 def write_profile(profile, library, overrides=None):

@@ -10,7 +10,7 @@ import threading
 import zipfile
 
 from workspace import ROOT, Workspace
-from zotero_acceptance import ZOTERO, bundle_module, write_profile
+from zotero_acceptance import ZOTERO, bundle_module, check_windows_zotero, write_profile
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -140,7 +140,9 @@ def run(work, report, xpi):
                 z.writestr('bootstrap.js',js)
                 z.writestr('locations.js',locations)
             cmd=[os.environ.get('ZOTERO_BIN') or ZOTERO]
-            if os.name=='nt':cmd.append('-wait-for-browser')
+            if os.name=='nt':
+                check_windows_zotero(cmd[0], extensions)
+                cmd.append('-wait-for-browser')
             with (report/(locale+'.log')).open('w') as log:
                 subprocess.run([*cmd,'-no-remote','-profile',profile,'--dataDir',library],env={**os.environ,'MOZ_NO_REMOTE':'1'},
                                stdout=log,stderr=subprocess.STDOUT,timeout=105,check=True)
