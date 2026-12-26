@@ -736,18 +736,9 @@ async def restore_offline_assets_package_async(input_path: Path | None = None):
 def get_offline_assets_tag(file_list: dict | None = None):
     if file_list is None:
         file_list = generate_all_assets_file_list()
-    import orjson
-
-    # noinspection PyTypeChecker
-    offline_assets_tag = hashlib.sha3_256(
-        orjson.dumps(
-            file_list,
-            option=orjson.OPT_APPEND_NEWLINE
-            | orjson.OPT_INDENT_2
-            | orjson.OPT_SORT_KEYS,
-        )
-    ).hexdigest()
-    return offline_assets_tag
+    # The exact UTF-8 layout is part of existing offline package filenames.
+    manifest = json.dumps(file_list, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    return hashlib.sha3_256(manifest.encode("utf-8")).hexdigest()
 
 
 def generate_offline_assets_package(output_directory: Path | None = None):

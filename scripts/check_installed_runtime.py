@@ -33,6 +33,7 @@ FORBIDDEN_DISTRIBUTIONS = {
     "gradio-pdf",
     "legacy-cgi",
     "opencv-python",
+    "orjson",
     "pandas",
     "pdf2zh-next",
     "pydantic-settings",
