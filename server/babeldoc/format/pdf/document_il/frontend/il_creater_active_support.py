@@ -315,9 +315,15 @@ def _render_passthrough_instructions(
         return op not in ("W n", "W* n")
 
     rendered: list[str] = []
+    previous_gs = None
     for op, arg in instructions:
         if not should_keep(op):
             continue
+        # Superseded colors can leave thousands of identical gs calls per mark.
+        # Compare the full argument (including the CTM used by soft masks).
+        if op == "gs" and previous_gs is not None and arg == previous_gs:
+            continue
+        previous_gs = arg if op == "gs" else None
         if (
             op == "gs"
             and target_ctm_for_extgstate is not None
