@@ -6,11 +6,13 @@ import os
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 from urllib.error import HTTPError
 
 import managed_engine as engine
 from build_xpi_engine import build
+from check_pypi_artifacts import REQUIRED_RUNTIME_FILES
 
 
 class EngineTests(unittest.TestCase):
@@ -172,6 +174,8 @@ class BundleTests(unittest.TestCase):
             build(folder)
             manifest = json.loads((folder/'manifest.json').read_bytes())
             self.assertEqual(hashlib.sha256((folder/'service.zip').read_bytes()).hexdigest(), manifest['sha256'])
+            with zipfile.ZipFile(folder / 'service.zip') as archive:
+                self.assertFalse(REQUIRED_RUNTIME_FILES.difference(archive.namelist()))
             self.assertEqual(set(manifest['platforms']), {'windows-x64','macos-arm64'})
             build(folder)
             self.assertEqual(json.loads((folder/'manifest.json').read_bytes()), manifest)

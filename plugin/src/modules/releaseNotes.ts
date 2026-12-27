@@ -216,6 +216,23 @@ export const releaseSummaries: ReleaseSummary[] = [
             },
         ],
     },
+    {
+        version: "1.9.11",
+        notes: [
+            {
+                id: "duplicate-ocr-text",
+                message: "release-duplicate-ocr",
+                cardMessage: "release-card-duplicate-ocr",
+                priority: 0,
+            },
+            {
+                id: "table-numbers",
+                message: "release-table-numbers",
+                cardMessage: "release-card-table-numbers",
+                priority: 1,
+            },
+        ],
+    },
 ];
 
 export function compareVersions(a: string, b: string): number {

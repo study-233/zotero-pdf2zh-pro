@@ -1680,7 +1680,7 @@ soap = [
 
 [[package]]
 name = "zotero-pdf2zh-pro"
-version = "1.9.10"
+version = "1.9.11"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
