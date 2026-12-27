@@ -121,6 +121,15 @@ export function matchSourceParagraphs(
 
 type Reader = _ZoteroTypes.ReaderInstance;
 
+// In Zotero 11 the default window may be a different window with a library tab.
+export function readerWindowOptions(
+    reader?: Reader,
+): (_ZoteroTypes.Reader.OpenOptions & { window: Window }) | undefined {
+    const win = reader?._window;
+    if (win?.Zotero_Tabs && "windowID" in win.Zotero_Tabs)
+        return { window: win };
+}
+
 const returnControls = new Map<Document, () => void>();
 
 export function clearSourceReturnControls() {
@@ -161,7 +170,12 @@ function offerReturn(
         if (live && origin.tabID)
             origin._window?.Zotero_Tabs.select(origin.tabID);
         else if (live) origin._window?.focus();
-        else if (origin.itemID) await Zotero.Reader.open(origin.itemID);
+        else if (origin.itemID)
+            await Zotero.Reader.open(
+                origin.itemID,
+                undefined,
+                readerWindowOptions(reader),
+            );
         remove();
     });
     returnControls.set(doc, remove);
@@ -193,12 +207,17 @@ export async function openSourcePage(
     )
         throw new Error(getString("source-lookup-changed"));
     const pageIndex = page - 1;
-    let reader = await Zotero.Reader.open(item.id, { pageIndex });
+    const options = readerWindowOptions(origin);
+    let reader = await Zotero.Reader.open(item.id, { pageIndex }, options);
     if (!origin) return;
     // Selecting a hibernated tab starts an asynchronous Reader.open and returns undefined.
     for (let attempt = 0; !reader && attempt < 40; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 100));
-        reader = Zotero.Reader._readers.find((r) => r.itemID === item.id);
+        reader = Zotero.Reader._readers.find(
+            (r) =>
+                r.itemID === item.id &&
+                (!options || r._window === options.window),
+        );
     }
     if (!reader) return;
     await reader._initPromise;

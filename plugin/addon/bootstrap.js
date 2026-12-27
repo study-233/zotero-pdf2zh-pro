@@ -38,9 +38,10 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
     };
     ctx._globalThis = ctx;
 
-    Services.scriptloader.loadSubScript(
-        `${rootURI}/content/scripts/__addonRef__.js`,
-        ctx,
+    // Load only the bundled script from this add-on's own jar:file: URI.
+    Services.scriptloader.loadSubScriptWithOptions(
+        `${rootURI}content/scripts/__addonRef__.js`,
+        { target: ctx, allowUnsafeURL: true },
     );
     Zotero.__addonInstance__.hooks.onStartup(reason);
 }
@@ -68,8 +69,6 @@ async function shutdown({ id, version, resourceURI, rootURI }, reason) {
     Cc["@mozilla.org/intl/stringbundle;1"]
         .getService(Components.interfaces.nsIStringBundleService)
         .flushBundles();
-
-    Cu.unload(`${rootURI}/content/scripts/__addonRef__.js`);
 
     if (chromeHandle) {
         chromeHandle.destruct();

@@ -319,6 +319,36 @@ function favorite(overrides = {}) {
         ...overrides,
     };
 }
+test("favorites return to the saved position in the requesting reader window", async () => {
+    const visits = [];
+    const { openFavorite } = load(
+        "selectionFavorites",
+        { "../../package.json": config },
+        {
+            Zotero: {
+                Libraries: { userLibraryID: 1 },
+                Items: {
+                    getByLibraryAndKey: () => ({
+                        id: 7,
+                        getFilePathAsync: async () => "paper.pdf",
+                    }),
+                },
+                Reader: { open: (...args) => visits.push(args) },
+            },
+            IOUtils: { exists: async () => true },
+        },
+    );
+    const entry = favorite();
+    const window = {};
+    await openFavorite(entry, { window });
+    assert.equal(visits[0][0], 7);
+    assert.deepEqual(visits[0][1].position, {
+        pageIndex: 3,
+        rects: entry.rects,
+    });
+    assert.equal(visits[0][2].window, window);
+});
+
 test("favorites serialize writes, dedupe only identical sources, recover after restart and merge without overwriting", async () => {
     const files = new Map();
     let fail = false;

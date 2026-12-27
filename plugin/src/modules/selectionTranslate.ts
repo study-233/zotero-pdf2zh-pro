@@ -348,6 +348,9 @@ export async function translateSelection(
 }
 
 type Reader = _ZoteroTypes.ReaderInstance;
+type ReaderTabs = {
+    isOwnTabEvent?(data: unknown, id: string | number): boolean;
+};
 const fingerprints = new WeakMap<
     Reader,
     { signature: string; value: Promise<string> }
@@ -1877,22 +1880,26 @@ export function registerSelectionTranslation(): void {
     if (Zotero.Notifier?.registerObserver)
         tabObserver = Zotero.Notifier.registerObserver(
             {
-                notify(event, type, ids) {
+                notify(event, type, ids, extraData) {
                     if (
                         type !== "tab" ||
                         (event !== "select" && event !== "close")
                     )
                         return;
                     for (const state of states.values()) {
-                        if (
-                            event === "close" &&
-                            ids.some((id) => String(id) === state.reader.tabID)
-                        )
-                            dispose(state);
-                        else if (
-                            event === "select" &&
-                            !ids.some((id) => String(id) === state.reader.tabID)
-                        ) {
+                        // Zotero 11 broadcasts tab changes from all windows.
+                        const tabs = state.reader._window?.Zotero_Tabs as
+                            ReaderTabs | undefined;
+                        const local = ids.filter(
+                            (id) =>
+                                tabs?.isOwnTabEvent?.(extraData, id) !== false,
+                        );
+                        if (!local.length) continue;
+                        const current = local.some(
+                            (id) => String(id) === state.reader.tabID,
+                        );
+                        if (event === "close" && current) dispose(state);
+                        else if (event === "select" && !current) {
                             state.onStreamEnd?.("已切换论文，生成已停止。");
                             invalidate(state);
                             dismiss(state);

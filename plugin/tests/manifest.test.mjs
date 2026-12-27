@@ -29,7 +29,7 @@ const expected = {
     updateUrl:
         "https://github.com/study-233/zotero-pdf2zh-pro/releases/latest/download/update.json",
     strictMinVersion: "8.0",
-    strictMaxVersion: "10.0.*",
+    strictMaxVersion: "11.*",
 };
 
 function assertNoUpdateUrl(value, label) {

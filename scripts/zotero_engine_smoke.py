@@ -13,7 +13,7 @@ import zipfile
 
 from managed_engine import health, interpreter, request, locked, version_folder
 from workspace import ROOT, Workspace
-from zotero_acceptance import ZOTERO, bundle_module, write_profile
+from zotero_acceptance import ZOTERO, bundle_module, smoke_manifest, write_profile
 
 HARNESS = r"""
 function install() {}
@@ -26,7 +26,7 @@ async function run(uri) {
         for (let n = 0; !Zotero.pdf2zhpro?.data.locale && n < 200; n++)
             await Zotero.Promise.delay(100);
         const sandbox = { Zotero, ChromeUtils, Services, Ci, Cc, IOUtils, PathUtils };
-        Services.scriptloader.loadSubScript(uri + 'test.js', sandbox);
+        Services.scriptloader.loadSubScriptWithOptions(uri + 'test.js', { target: sandbox, allowUnsafeURL: true });
         const state = await sandbox.smokeModule.runEngineManager(ROOT_PATH, PORT);
         if (state !== 'ready') throw Error(state);
         await IOUtils.writeUTF8(RECEIPT, JSON.stringify({version: Zotero.version, abi: Services.appinfo.XPCOMABI, state}));
@@ -169,10 +169,8 @@ def run(work, report):
         s.bind(('127.0.0.1', 0))
         port = s.getsockname()[1]
     receipt = report / 'engine-smoke.json'
-    manifest = dict(manifest_version=2, name='Engine acceptance', version='1',
-                    applications={'zotero': {'id': 'engine-smoke@pdf2zh.invalid',
-                    'update_url': 'https://example.invalid/updates.json', 'strict_min_version': '8.0',
-                    'strict_max_version': '10.0.*'}})
+    manifest = smoke_manifest('Engine acceptance', 'engine-smoke@pdf2zh.invalid',
+                              version='1', update_url='https://example.invalid/updates.json')
     with zipfile.ZipFile(extensions / 'engine-smoke@pdf2zh.invalid.xpi', 'w') as z:
         z.writestr('manifest.json', json.dumps(manifest))
         z.writestr('test.js', bundle_module('export {runEngineManager} from "./src/modules/managedEngine"'))

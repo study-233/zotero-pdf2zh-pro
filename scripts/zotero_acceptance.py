@@ -13,6 +13,23 @@ ZOTERO = Path("/Applications/Zotero.app/Contents/MacOS/zotero")
 SUITES = ("zotero_import_smoke.py", "zotero_upload_smoke.py", "zotero_reliability_smoke.py")
 
 
+def smoke_manifest(name, addon_id, *, version="1.0", update_url="https://example.invalid/update.json"):
+    """Use the plugin's supported Zotero versions without inheriting its identity or update feed."""
+    source = json.loads((ROOT / "plugin/addon/manifest.json").read_text(encoding="utf-8"))
+    zotero = source["applications"]["zotero"]
+    return {
+        "manifest_version": 2,
+        "name": name,
+        "version": version,
+        "applications": {"zotero": {
+            "id": addon_id,
+            "update_url": update_url,
+            "strict_min_version": zotero["strict_min_version"],
+            "strict_max_version": zotero["strict_max_version"],
+        }},
+    }
+
+
 def write_profile(profile, library, overrides=None):
     prefs = {
         "extensions.zotero.dataDir": str(library),

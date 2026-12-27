@@ -866,6 +866,35 @@ test("pending selection is cancelled by outside click, Escape or tab change", as
     }
 });
 
+test("Zotero 11 tab changes only cancel selections in their own window", async () => {
+    const f = fixture();
+    f.state.respond = () => new Promise(() => {});
+    const reader = {
+        type: "pdf",
+        itemID: 7,
+        tabID: "paper",
+        _window: {
+            Zotero_Tabs: {
+                windowID: "reader",
+                isOwnTabEvent(data, id) {
+                    return data[id].windowID === this.windowID;
+                },
+            },
+        },
+    };
+    f.select("A selected sentence.", reader);
+    await f.advance();
+    const { request } = f.requests[0];
+    f.notify("select", "tab", ["other"], { other: { windowID: "library" } });
+    assert.equal(request.aborted, false);
+    assert.equal(f.cards[0].alive, true);
+    f.notify("select", "tab", ["other"], { other: { windowID: "reader" } });
+    assert.equal(request.aborted, true);
+    assert.equal(f.cards[0].alive, false);
+    f.notify("close", "tab", ["paper"], { paper: { windowID: "reader" } });
+    assert.equal(f.watches[0].cleaned, true);
+});
+
 test("native source menu clicks keep an unpinned view alive while switching dictionary or translation service", async () => {
     for (const mode of ["lookup", "translate"]) {
         const f = fixture();

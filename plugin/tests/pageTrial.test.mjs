@@ -35,8 +35,8 @@ function setup() {
         "../../package.json": { config: { addonRef: "test", addonID: "test" } },
         "../utils/locale": { getString: (k) => k },
         "./pageTrialDialog": {
-            selectTrialPages(_win, _title, total, initial, parse) {
-                const args = { total, initial, parse };
+            selectTrialPages(window, title, total, initial, parse) {
+                const args = { window, title, total, initial, parse };
                 dialogs.push(args);
                 return action?.(args);
             },
@@ -47,7 +47,8 @@ function setup() {
         },
         "./pdf2zhTaskManager": {
             PDF2zhTaskManager: {
-                processWorker: async (trial) => submitted.push(trial),
+                processWorker: async (items, pages) =>
+                    submitted.push({ items, pages }),
             },
         },
     };
@@ -107,9 +108,9 @@ test("the reader uses the clicked or active split page, and cancel never submits
                 },
             },
         };
-    await f.openPageTrial(reader);
+    await f.openPageTrial({ reader });
     assert.equal(f.dialogs[0].initial, "9");
-    await f.openPageTrial(reader, 3);
+    await f.openPageTrial({ reader, clickedPageIndex: 3 });
     assert.equal(f.dialogs[1].initial, "4");
     assert.deepEqual(f.submitted, []);
     f.setAction((args) => {
@@ -117,7 +118,18 @@ test("the reader uses the clicked or active split page, and cancel never submits
     });
     await f.openPageTrial();
     assert.equal(f.dialogs[2].initial, "");
-    assert.deepEqual(f.submitted, [{ item: f.item, pages: "2-4" }]);
+    assert.deepEqual(f.submitted, [{ items: [f.item], pages: "2-4" }]);
+});
+
+test("library trial uses the menu window and item even if the active tab changes", async () => {
+    const f = setup();
+    const item = { ...f.item, id: 92, attachmentFilename: "another.pdf" };
+    const window = {};
+    f.setAction(() => "3");
+    await f.openPageTrial({ selection: { window, items: [item] } });
+    assert.equal(f.dialogs[0].window, window);
+    assert.equal(f.dialogs[0].title, "another.pdf");
+    assert.deepEqual(f.submitted, [{ items: [item], pages: "3" }]);
 });
 
 test("in-window page picker validates edits and presets, and cleans up every dismissal path", async () => {

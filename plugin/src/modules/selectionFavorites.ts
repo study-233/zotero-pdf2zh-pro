@@ -310,7 +310,10 @@ export function favoriteLibrary(
           }
         : { type: "user" };
 }
-export async function openFavorite(entry: SelectionFavorite): Promise<string> {
+export async function openFavorite(
+    entry: SelectionFavorite,
+    options?: _ZoteroTypes.Reader.OpenOptions,
+): Promise<string> {
     const libraryID =
         entry.library.type === "group"
             ? Zotero.Groups.getLibraryIDFromGroupID(entry.library.groupID!)
@@ -328,12 +331,21 @@ export async function openFavorite(entry: SelectionFavorite): Promise<string> {
     const changed =
         !!entry.fingerprint &&
         (await IOUtils.computeHexDigest(file, "sha256")) !== entry.fingerprint;
-    await Zotero.Reader.open(item.id, {
-        pageIndex: entry.pageIndex,
-        ...(!changed && entry.rects
-            ? { position: { pageIndex: entry.pageIndex, rects: entry.rects } }
-            : {}),
-    });
+    await Zotero.Reader.open(
+        item.id,
+        {
+            pageIndex: entry.pageIndex,
+            ...(!changed && entry.rects
+                ? {
+                      position: {
+                          pageIndex: entry.pageIndex,
+                          rects: entry.rects,
+                      },
+                  }
+                : {}),
+        },
+        options,
+    );
     return changed
         ? "附件已变化，已定位到页码；原选区可能已经变化。"
         : "已返回原文。";

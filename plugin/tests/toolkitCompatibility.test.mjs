@@ -47,7 +47,7 @@ function menuFixture(registerResult) {
                         addonID: "pdf2zhpro@test",
                     },
                 },
-                hooks: { onDialogEvents: (command) => commands.push(command) },
+                hooks: { onDialogEvents: (...args) => commands.push(args) },
             },
         },
         {
@@ -106,17 +106,38 @@ test("native item menu registers once across main-window loads and retains all a
         "TXT…",
         "What is new and help",
     ]);
+    const window = { ZoteroPane: { getSelectedItems: () => [{ id: 1 }] } };
+    const context = {
+        menuElem: { ownerDocument: { defaultView: window } },
+        items: [{ id: 2 }],
+        get collectionTreeRow() {
+            throw new Error("Multiple collections selected");
+        },
+    };
     for (const menu of submenu.menus.flatMap((menu) => menu.menus || [menu]))
-        menu.onCommand();
-    assert.deepEqual(commands, [
-        "translatePDF",
-        "openTaskManager",
-        "pageTrial",
-        "exportDocument",
-        "exportDocument",
-        "exportDocument",
-        "openNoticeHelp",
-    ]);
+        menu.onCommand(null, context);
+    assert.deepEqual(
+        commands.map(([command]) => command),
+        [
+            "translatePDF",
+            "openTaskManager",
+            "pageTrial",
+            "exportDocument",
+            "exportDocument",
+            "exportDocument",
+            "openNoticeHelp",
+        ],
+    );
+    for (const index of [0, 2, 3, 4, 5]) {
+        assert.equal(commands[index][2].window, window);
+        assert.deepEqual(commands[index][2].items, [{ id: 2 }]);
+    }
+    context.items = [];
+    submenu.menus[0].onCommand(null, context);
+    assert.deepEqual(commands.at(-1)[2].items, []);
+    delete context.items;
+    submenu.menus[0].onCommand(null, context);
+    assert.deepEqual(commands.at(-1)[2].items, [{ id: 1 }]);
 });
 
 test("help actions register a stable preferences pane and navigate with a CSS selector", async () => {

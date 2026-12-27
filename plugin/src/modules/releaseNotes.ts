@@ -199,6 +199,23 @@ export const releaseSummaries: ReleaseSummary[] = [
             },
         ],
     },
+    {
+        version: "1.9.10",
+        notes: [
+            {
+                id: "zotero-11-windows",
+                message: "release-zotero-11",
+                cardMessage: "release-card-zotero-11",
+                priority: 0,
+            },
+            {
+                id: "reader-window-selection",
+                message: "release-reader-window",
+                cardMessage: "release-card-reader-window",
+                priority: 1,
+            },
+        ],
+    },
 ];
 
 export function compareVersions(a: string, b: string): number {

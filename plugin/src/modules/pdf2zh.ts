@@ -1,6 +1,19 @@
 import { getString } from "../utils/locale";
 import { preparePreferenceTarget } from "./preferenceCards";
 
+export type LibrarySelection = { window: Window; items: Zotero.Item[] };
+
+function menuSelection(
+    context: _ZoteroTypes.MenuManager.LibraryMenuContext,
+): LibrarySelection {
+    // Zotero 11 can have a different selection in each window and library tab.
+    const window = context.menuElem.ownerDocument.defaultView!;
+    return {
+        window,
+        items: context.items ?? window.ZoteroPane.getSelectedItems(),
+    };
+}
+
 export class PDF2zhBasicFactory {
     static paneID = "pdf2zhpro-preferences";
     static async registerPrefs() {
@@ -52,8 +65,12 @@ export class PDF2zhUIFactory {
                                     `zotero-pdf2zh-pro: ${getString("prefs-menu-translate")}`,
                                 );
                             },
-                            onCommand: () =>
-                                addon.hooks.onDialogEvents("translatePDF"),
+                            onCommand: (_event, context) =>
+                                addon.hooks.onDialogEvents(
+                                    "translatePDF",
+                                    undefined,
+                                    menuSelection(context),
+                                ),
                         },
                         {
                             menuType: "menuitem",
@@ -74,8 +91,12 @@ export class PDF2zhUIFactory {
                                     "label",
                                     getString("trial-menu"),
                                 ),
-                            onCommand: () =>
-                                addon.hooks.onDialogEvents("pageTrial"),
+                            onCommand: (_event, context) =>
+                                addon.hooks.onDialogEvents(
+                                    "pageTrial",
+                                    undefined,
+                                    menuSelection(context),
+                                ),
                         },
                         {
                             menuType: "submenu",
@@ -95,10 +116,11 @@ export class PDF2zhUIFactory {
                                         getString(`export-format-${format}`),
                                     );
                                 },
-                                onCommand: () =>
+                                onCommand: (_event, context) =>
                                     addon.hooks.onDialogEvents(
                                         "exportDocument",
                                         format,
+                                        menuSelection(context),
                                     ),
                             })),
                         },

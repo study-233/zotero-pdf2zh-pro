@@ -11,13 +11,69 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import zipfile
 from workspace import ROOT, Workspace
-from zotero_acceptance import create_test_pdf, run_phase, write_profile
+from zotero_acceptance import create_test_pdf, run_phase, smoke_manifest, write_profile
 
 BOOTSTRAP = r'''
 function install() {}
 function uninstall() {}
 function shutdown() {}
 function startup() { void run(); }
+async function checkWindowAndTab(win, dialog, input, wait, check) {
+ const pane=win.ZoteroPane, tabs=win.Zotero_Tabs;
+ const second=Zotero.openMainWindow({readerTabState:{itemID:input.id}});
+ let id;
+ try {
+  await wait(()=>second.Zotero_Tabs?.selectedType==='reader'
+   && Zotero.Reader.getByTabID(second.Zotero_Tabs.selectedID)?._internalReader);
+  check(!second.ZoteroPane.libraryView,'PDF opens in a reader-only main window');
+  // Supply a selection in the real PDF reader, using the recovered local translation.
+  const reader=Zotero.Reader.getByTabID(second.Zotero_Tabs.selectedID);
+  await reader._initPromise;
+  const doc=reader._iframeWindow.document;
+  const anchor=doc.createElement('div');
+  anchor.className='selection-popup';
+  doc.body.append(anchor);
+  const annotation={text:'Isolated source sentence.',position:{pageIndex:0,rects:[[72,764,190,776]]}};
+  Zotero.Reader._dispatchEvent({type:'renderTextSelectionPopup',reader,doc,params:{annotation},append:node=>anchor.append(node)});
+  const result=()=>doc.querySelector('.pdf2zh-selection-card .st-body')?.textContent.includes('隔离测试译文。');
+  await wait(result);
+  check(result(),'reader selection displays the recovered translation memory');
+  id=tabs.addLibraryTab(pane.getNewLibraryTabData());
+  await pane.waitForLibraryView(id);
+  check(result(),'switching library tabs in a different window preserves the selection');
+ } finally {second.close();}
+ await wait(()=>second.closed && !Zotero.getMainWindows().includes(second));
+ check(!dialog.closed && dialog.document.getElementById('task-list'),'closing another window preserves the task list');
+
+ const alert=win.alert;
+ try {
+  const libraryView=await pane.waitForLibraryView(id);
+  await pane.selectItem(input.id,{libraryView});
+  check(tabs.selectedID===id && pane.getSelectedItems(true)[0]===input.id,'source PDF selected in a new library tab');
+  await pane.buildItemContextMenu();
+  // Populate Zotero's lazy submenus, including the overflow group on small screens.
+  const popup=win.document.getElementById('zotero-itemmenu');
+  const show=menu=>menu.dispatchEvent(new win.Event('popupshowing'));
+  show(popup);
+  const group=popup.querySelector('[data-l10n-id="menu-custom-group-submenu"] > menupopup');
+  if(group)show(group);
+  show(popup.querySelector('menu[label="zotero-pdf2zh-pro"] > menupopup'));
+  const label=Zotero.pdf2zhpro.data.locale.current.formatValueSync('pdf2zhpro-trial-menu');
+  const command=Array.from(popup.querySelectorAll('menuitem')).find(item=>item.getAttribute('label')===label);
+  check(command && !command.disabled,'native item menu exposes page trial');
+  // A changed selection must not replace the menu's captured PDF. Avoid a blocking alert on failure.
+  let error;
+  win.alert=message=>{error=message;};
+  pane.itemsView.selection.clearSelection();
+  command.doCommand();
+  const trial=()=>win.document.getElementById('pdf2zh-page-trial');
+  await wait(()=>error || trial()?.open);
+  if(error)throw new Error(error);
+  check(trial().querySelector('#pdf2zh-trial-file').textContent===input.attachmentFilename,'page trial uses the right-clicked PDF');
+  trial().querySelector('.cancel').click();
+  check(!trial(),'page trial cancels and closes');
+ } finally {win.alert=alert;tabs.close(id,{skipHistory:true});}
+}
 async function run() {
  const work=WORK, report=REPORT, url=SERVER, phase=PHASE;
  let dialog;
@@ -88,6 +144,13 @@ async function run() {
     check(parent.getAttachments().length===2,'plugin restart does not duplicate imported result');
     check(!api.getTasks().some(t=>t.taskId==='delete'),'deleted task does not return after server restart');
     check(api.getTasks().find(t=>t.taskId==='cancel')?.status==='cancelled','persisted cancellation stays cancelled on restart');
+    if(parseInt(Zotero.version,10)>=11) {
+     const input=await Zotero.Items.getAsync(info.itemID);
+     await Promise.race([
+      checkWindowAndTab(win,dialog,input,wait,check),
+      Zotero.Promise.delay(30000).then(()=>{throw new Error('window and tab checks timed out');}),
+     ]);
+    }
    }
   }
   await IOUtils.writeUTF8(report+'/phase-'+phase+'.json',JSON.stringify({passed:true,version:Zotero.version,checks,taskWindowText:dialog.document.body.textContent.slice(-16000)}));
@@ -111,7 +174,7 @@ def run(work, report):
         from translation_memory import TranslationMemory,document_fingerprint
         from maintenance import control_token
         from werkzeug.serving import make_server
-        create_test_pdf(work / 'input.pdf', 'Isolated PDF translation and import test.')
+        create_test_pdf(work / 'input.pdf', 'Isolated source sentence.')
         manager=server.TASK_MANAGER
         manager._start_worker_locked=lambda:None
         manager._translator=pdf.translate_pdf_with_callbacks
@@ -151,6 +214,12 @@ def run(work, report):
                 raise OSError('injected disk full')
             original_write(path,content)
         manager._write_snapshot=write
+        @server.app.before_request
+        def only_cached_selections():
+            from flask import request
+            if request.path.startswith('/translate-text') and request.json.get('allowGenerate') is not False:
+                return {'error': 'No external provider in native acceptance'}, 403
+
         @server.app.get('/audit/storage')
         def storage():
             from flask import request
@@ -169,7 +238,7 @@ def run(work, report):
             'extensions.zotero.pdf2zhpro.taskBindingsBackup': '[]',
             'extensions.zotero.pdf2zhpro.notifyOnTranslationComplete': False,
         }
-        manifest={'manifest_version':2,'name':'Isolated reliability acceptance','version':'1.0','applications':{'zotero':{'id':'reliability-smoke@pdf2zh.invalid','update_url':'https://example.invalid/update.json','strict_min_version':'8.0','strict_max_version':'10.0.*'}}}
+        manifest = smoke_manifest('Isolated reliability acceptance', 'reliability-smoke@pdf2zh.invalid')
         for phase in (1,2,3):
             prefs=dict(base)
             if phase==1:prefs['extensions.zotero.pdf2zhpro.taskBindings']='{"truncated":'

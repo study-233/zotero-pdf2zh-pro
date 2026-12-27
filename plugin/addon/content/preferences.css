@@ -350,7 +350,7 @@
     border-color: var(--pref-accent);
 }
 .pdf2zh-pref-pane input:disabled,
-.pdf2zh-pref-pane menulist[disabled="true"] {
+.pdf2zh-pref-pane menulist[disabled] {
     color: var(--pref-muted);
 }
 .pdf2zh-pref-pane .compact-toolbar button,
@@ -815,7 +815,7 @@
 }
 .pdf2zh-pref-pane
     :is(button, input, menulist, checkbox, summary):not(:disabled):not(
-        [disabled="true"]
+        [disabled]
     ):focus-visible {
     outline: 2px solid var(--pref-focus);
     outline-offset: 2px;

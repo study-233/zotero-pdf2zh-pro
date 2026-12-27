@@ -19,11 +19,14 @@ import { stopDevelopmentLibrary } from "./modules/developmentLibrary";
 import { stopDiagnostics } from "./modules/diagnostics";
 import { stopPreferenceCards } from "./modules/preferenceCards";
 // lifecycle hooks
-import { PDF2zhBasicFactory, PDF2zhUIFactory } from "./modules/pdf2zh";
+import {
+    type LibrarySelection,
+    PDF2zhBasicFactory,
+    PDF2zhUIFactory,
+} from "./modules/pdf2zh";
 import { PDF2zhTaskManager } from "./modules/pdf2zhTaskManager";
 import { initLocale } from "./utils/locale";
 import { getPref } from "./utils/prefs";
-import { createZToolkit } from "./utils/ztoolkit";
 import {
     registerPrefsScripts,
     initializeProfileMigration,
@@ -102,7 +105,6 @@ async function onStartup(reason?: number) {
 }
 
 async function onMainWindowLoad(_win: Window): Promise<void> {
-    addon.data.ztoolkit = createZToolkit();
     _win.MozXULElement.insertFTLIfNeeded(
         `${addon.data.config.addonRef}-addon.ftl`,
     );
@@ -118,9 +120,11 @@ async function onPrefsEvent(type: string, data: { [key: string]: any }) {
 }
 
 async function onMainWindowUnload(_win: Window): Promise<void> {
-    cancelDocumentExport();
     unregisterNoticeWindow(_win);
-    ztoolkit.unregisterAll();
+    cancelDocumentExport(_win);
+    // The task list is shared by every main window, including reader-only ones.
+    if (Zotero.getMainWindows().some((win) => win !== _win && !win.closed))
+        return;
     addon.data.dialog?.window?.close();
     PDF2zhTaskManager.closeWindow();
 }
@@ -157,14 +161,18 @@ async function onNotify(
 
 function onShortcuts(_type: string) {}
 
-function onDialogEvents(type: string, format?: DocumentExportFormat) {
+function onDialogEvents(
+    type: string,
+    format?: DocumentExportFormat,
+    selection?: LibrarySelection,
+) {
     if (type === "exportDocument" && format)
-        void exportSelectedDocument(format);
+        void exportSelectedDocument(format, selection);
     if (type === "openNoticeHelp") openNoticeHelp();
     if (type === "reloginChatGPT") openChatGPTLogin();
-    if (type === "pageTrial") void openPageTrial();
+    if (type === "pageTrial") void openPageTrial({ selection });
     if (type === "translatePDF") {
-        PDF2zhTaskManager.processWorker();
+        void PDF2zhTaskManager.processWorker(selection?.items);
     }
     if (type === "openTaskManager") {
         PDF2zhTaskManager.openWindow();

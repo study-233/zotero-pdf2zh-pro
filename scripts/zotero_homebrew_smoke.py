@@ -4,7 +4,7 @@ import shutil
 import zipfile
 
 from workspace import ROOT, Workspace
-from zotero_acceptance import run_phase, write_profile
+from zotero_acceptance import run_phase, smoke_manifest, write_profile
 
 
 HARNESS = r"""
@@ -86,9 +86,7 @@ def main(work, report):
     library.mkdir()
     shutil.copyfile(ROOT / "plugin/build/zotero-pdf2zh-pro.xpi", extensions / "zotero-pdf2zh-pro@study-233.xpi")
     addon = "brew-pane-smoke@pdf2zh.invalid"
-    manifest = {"manifest_version": 2, "name": "Brew preferences acceptance", "version": "1.0",
-                "applications": {"zotero": {"id":addon, "update_url":"https://example.invalid/update.json",
-                                             "strict_min_version":"8.0","strict_max_version":"10.0.*"}}}
+    manifest = smoke_manifest("Brew preferences acceptance", addon)
     for locale, dark in [("zh-CN", 1), ("en-US", 0)]:
         write_profile(profile, library, {"intl.locale.requested":locale, "ui.systemUsesDarkTheme":dark,
             "extensions.zotero.pdf2zhpro.engineManagement":"external",

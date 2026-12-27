@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { URL } from "node:url";
+import { JSDOM } from "jsdom";
 import ts from "typescript";
 
 function fixture() {
@@ -23,7 +24,12 @@ function fixture() {
             getByLibraryAndKeyAsync: async (library, key) =>
                 library === 3 && key === "ORIGINAL" && item,
         },
-        Reader: { open: async (...args) => visits.push(args) },
+        Reader: {
+            _readers: [],
+            async open(...args) {
+                visits.push(args);
+            },
+        },
     };
     const sourceHash = "a".repeat(64);
     new Function("require", "exports", "Zotero", "IOUtils", outputText)(
@@ -46,7 +52,7 @@ function fixture() {
             7: [["Noise fell.", "噪声下降。"]],
         },
     };
-    return { ...mod, map, visits };
+    return { ...mod, map, visits, Reader: zotero.Reader };
 }
 
 test("reverse matches stay on the mapped physical page, preserve ambiguity, and survive later translations", () => {
@@ -93,7 +99,56 @@ test("map integrity and exact source identity guard opening the wrong PDF", asyn
     );
     assert.deepEqual(visits, []);
     await openSourcePage(3, binding, 3);
-    assert.deepEqual(visits, [[123, { pageIndex: 2 }]]);
+    assert.deepEqual(visits, [[123, { pageIndex: 2 }, undefined]]);
+});
+
+test("a legacy standalone reader still opens the source in the library window", async () => {
+    const { map, openSourcePage, visits, Reader } = fixture();
+    const origin = { itemID: 456, _window: {} };
+    const source = {
+        itemID: 123,
+        _window: {},
+        _iframeWindow: new JSDOM().window,
+    };
+    Reader._readers.push(source);
+    await openSourcePage(
+        3,
+        { map, sourceKey: "ORIGINAL" },
+        3,
+        undefined,
+        origin,
+    );
+    assert.deepEqual(visits, [[123, { pageIndex: 2 }, undefined]]);
+    assert.ok(source._iframeWindow.document.querySelector("button"));
+});
+
+test("Zotero 11 restores and returns from a sleeping source tab in the translation window", async () => {
+    const { map, openSourcePage, visits, Reader } = fixture();
+    const source = (windowID) => ({
+        itemID: 123,
+        _window: { Zotero_Tabs: { windowID } },
+        _iframeWindow: new JSDOM().window,
+    });
+    const other = source("library");
+    const local = source("reader");
+    const owner = local._window;
+    const origin = { itemID: 456, _window: owner };
+    // A sleeping tab returns no reader, and the same PDF is open elsewhere.
+    Reader._readers.push(other, local);
+    await openSourcePage(
+        3,
+        { map, sourceKey: "ORIGINAL" },
+        3,
+        undefined,
+        origin,
+    );
+    assert.deepEqual(visits, [[123, { pageIndex: 2 }, { window: owner }]]);
+    assert.equal(other._iframeWindow.document.querySelector("button"), null);
+    const back = local._iframeWindow.document.querySelector("button");
+    assert.ok(back);
+    // If the translation was closed, reopening it must also keep the window.
+    back.click();
+    assert.deepEqual(visits[1], [456, undefined, { window: owner }]);
 });
 
 test("keeps dictionary and forward translation on the original half regardless of output order", () => {

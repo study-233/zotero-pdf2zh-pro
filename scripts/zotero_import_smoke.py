@@ -3,7 +3,7 @@ import json
 import zipfile
 
 from workspace import Workspace
-from zotero_acceptance import bundle_module, create_test_pdf, run_phase, write_profile
+from zotero_acceptance import bundle_module, create_test_pdf, run_phase, smoke_manifest, write_profile
 
 bootstrap = r'''
 function install() {}
@@ -16,7 +16,7 @@ async function startup({rootURI,resourceURI}) {
   while (!Zotero.getMainWindow()) await Zotero.Promise.delay(50);
   if (Zotero.DataDirectory.dir !== work+'/library') throw new Error('Wrong isolated data directory');
   const ctx={Zotero,IOUtils,PathUtils,DOMException:Zotero.getMainWindow().DOMException,ztoolkit:{log:(...args)=>Zotero.debug(args.join(' '))}};
-  Services.scriptloader.loadSubScript((rootURI || resourceURI.spec)+'store.js',ctx);
+  Services.scriptloader.loadSubScriptWithOptions((rootURI || resourceURI.spec)+'store.js', { target: ctx, allowUnsafeURL: true });
   const api=ctx.smokeModule;
   const phase=JSON.parse(await IOUtils.readUTF8(work+'/phase.json'));
   const results=[];
@@ -26,7 +26,7 @@ async function startup({rootURI,resourceURI}) {
    const diag={...ctx,AbortController:win.AbortController,Response:win.Response,DOMException:win.DOMException,Blob:win.Blob,TextEncoder:win.TextEncoder,setTimeout:win.setTimeout.bind(win),clearTimeout:win.clearTimeout.bind(win)};
    let bodyCancelled=false;
    diag.fetch=async()=>new win.Response(new win.ReadableStream({cancel(){bodyCancelled=true;}}));
-   Services.scriptloader.loadSubScript((rootURI || resourceURI.spec)+'diagnostics.js',diag);
+   Services.scriptloader.loadSubScriptWithOptions((rootURI || resourceURI.spec)+'diagnostics.js', { target: diag, allowUnsafeURL: true });
    let timeout=false;
    try {await diag.smokeModule.diagnosticFetch('http://isolated.invalid/tasks',{}, {totalMs:1000,idleMs:50});} catch(e) {timeout=e.name==='TimeoutError';}
    check(timeout && bodyCancelled,'native stalled response body times out and cancels');
@@ -81,8 +81,7 @@ def run(work, report):
     (profile/'extensions').mkdir(parents=True)
     library.mkdir()
     write_profile(profile, library, {"extensions.zotero.debug.log": True})
-    manifest = {'manifest_version': 2, 'name': 'Isolated task import test', 'version': '1.0',
-                'applications': {'zotero': {'id': 'task-import-smoke@pdf2zh.invalid', 'update_url': 'https://example.invalid/update.json', 'strict_min_version': '8.0', 'strict_max_version': '10.0.*'}}}
+    manifest = smoke_manifest('Isolated task import test', 'task-import-smoke@pdf2zh.invalid')
     with zipfile.ZipFile(profile/'extensions/task-import-smoke@pdf2zh.invalid.xpi', 'w') as archive:
         archive.writestr('manifest.json', json.dumps(manifest))
         archive.writestr('bootstrap.js', bootstrap.replace('WORK', json.dumps(str(work))).replace('REPORT', json.dumps(str(report))))

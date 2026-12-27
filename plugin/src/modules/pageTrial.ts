@@ -1,5 +1,6 @@
 import { config } from "../../package.json";
 import { getString } from "../utils/locale";
+import type { LibrarySelection } from "./pdf2zh";
 import { PDF2zhHelperFactory } from "./pdf2zhHelper";
 import { PDF2zhTaskManager } from "./pdf2zhTaskManager";
 import { recordDiagnostic } from "./diagnostics";
@@ -34,17 +35,22 @@ export function parseTrialPages(input: string, total: number) {
     };
 }
 
-export async function openPageTrial(
-    reader?: _ZoteroTypes.ReaderInstance,
-    clickedPageIndex?: number,
-) {
-    const win = reader?._window || Zotero.getMainWindow();
+export async function openPageTrial({
+    reader,
+    clickedPageIndex,
+    selection,
+}: {
+    reader?: _ZoteroTypes.ReaderInstance;
+    clickedPageIndex?: number;
+    selection?: LibrarySelection;
+} = {}) {
+    const win = reader?._window ?? selection?.window ?? Zotero.getMainWindow();
     try {
         const items = reader
             ? reader.itemID
                 ? Zotero.Items.get([reader.itemID])
                 : []
-            : win.ZoteroPane.getSelectedItems();
+            : (selection?.items ?? win.ZoteroPane.getSelectedItems());
         const selected = items.length === 1 && items[0];
         const item =
             selected && (await PDF2zhHelperFactory.getAttachmentItem(selected));
@@ -85,7 +91,7 @@ export async function openPageTrial(
             pageIndex === undefined ? "" : String(pageIndex + 1),
             parseTrialPages,
         );
-        if (pages) await PDF2zhTaskManager.processWorker({ item, pages });
+        if (pages) await PDF2zhTaskManager.processWorker([item], pages);
     } catch {
         recordDiagnostic("page_trial_open_failed");
         win.alert(getString("trial-open-error"));
@@ -102,7 +108,10 @@ const readerMenu: _ZoteroTypes.Reader.EventHandler<"createViewContextMenu"> = ({
         append({
             label: getString("trial-current"),
             onCommand: () =>
-                void openPageTrial(reader, hit?.position?.pageIndex),
+                void openPageTrial({
+                    reader,
+                    clickedPageIndex: hit?.position?.pageIndex,
+                }),
         });
     }
 };

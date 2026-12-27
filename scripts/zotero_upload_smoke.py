@@ -6,7 +6,7 @@ import threading
 import zipfile
 
 from workspace import ROOT, Workspace
-from zotero_acceptance import bundle_module, create_test_pdf, run_phase, write_profile
+from zotero_acceptance import bundle_module, create_test_pdf, run_phase, smoke_manifest, write_profile
 
 bootstrap = r'''
 var chromeHandle;
@@ -25,7 +25,7 @@ async function startup({rootURI,resourceURI}) {
   const base={Zotero,IOUtils,PathUtils,crypto:win.crypto,File:win.File,FormData:win.FormData,Blob:win.Blob,FileReader:win.FileReader,
    Response:win.Response,DOMException:win.DOMException,AbortController:win.AbortController,TextEncoder:win.TextEncoder,
    fetch:win.fetch.bind(win),setTimeout:win.setTimeout.bind(win),clearTimeout:win.clearTimeout.bind(win),ztoolkit:{log(){}}};
-  Services.scriptloader.loadSubScript(root+'upload.js',base);
+  Services.scriptloader.loadSubScriptWithOptions(root+'upload.js', { target: base, allowUnsafeURL: true });
   const {PDF2zhHelperFactory:helper, ServerTaskClient:client}=base.smokeModule;
   const input=await helper.prepareFileData({isAttachment:()=>true,getFilePath:()=>work+'/input.pdf'},true);
   check(input.file instanceof win.File && input.base64===undefined,'native file-backed upload avoids base64');
@@ -108,8 +108,7 @@ def run(work, report):
         (profile/'extensions').mkdir(parents=True)
         library.mkdir()
         write_profile(profile, library)
-        manifest={'manifest_version':2,'name':'Isolated binary upload test','version':'1.0',
-         'applications':{'zotero':{'id':'binary-smoke@pdf2zh.invalid','update_url':'https://example.invalid/update.json','strict_min_version':'8.0','strict_max_version':'10.0.*'}}}
+        manifest = smoke_manifest('Isolated binary upload test', 'binary-smoke@pdf2zh.invalid')
         with zipfile.ZipFile(profile/'extensions/binary-smoke@pdf2zh.invalid.xpi','w') as archive:
             archive.writestr('manifest.json',json.dumps(manifest))
             archive.writestr('bootstrap.js',bootstrap.replace('WORK',json.dumps(str(work))).replace('REPORT',json.dumps(str(report))).replace('SERVER',json.dumps(url)))

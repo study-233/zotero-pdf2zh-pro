@@ -5,6 +5,17 @@
 
 ## 未发布
 
+## v1.9.10 - 2026-12-27
+
+本次更新支持 Zotero 11 的多窗口和多文库标签页，继续兼容 Zotero 8–10。
+
+- **翻译与导出**　右键翻译、按页试译和导出使用打开菜单时选中的条目。关闭其他窗口不会取消导出或关闭任务列表。
+- **划词与对照阅读**　在其他窗口切换标签页不会中断划词翻译。反查原文、返回译文和从收藏跳转时，阅读器会留在当前窗口。
+
+已开启插件自动更新的用户可等待 Zotero 检查更新。若旧版已被禁用，可在「工具 → 插件」中检查更新，或下载新版 XPI 覆盖安装。无需卸载旧版或重新配置翻译服务。
+
+[Zotero 插件](https://github.com/study-233/zotero-pdf2zh-pro/releases/download/v1.9.10/zotero-pdf2zh-pro.xpi) · [Windows x64 安装器](https://github.com/study-233/zotero-pdf2zh-pro/releases/download/v1.9.10/zotero-pdf2zh-pro-windows-x64-setup.exe) · [安装指南](https://study-233.github.io/zotero-pdf2zh-pro/guide/) · [完整变更](https://github.com/study-233/zotero-pdf2zh-pro/compare/v1.9.9...v1.9.10)
+
 ## v1.9.9 - 2026-11-22
 
 现在可以在 Zotero 设置的「翻译服务」中管理本机后端，包括选择托管引擎的安装位置、迁移已有数据和跟随插件更新。

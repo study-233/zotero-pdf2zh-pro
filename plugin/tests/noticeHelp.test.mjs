@@ -82,18 +82,21 @@ for (const locale of ["zh-CN", "en-US"]) {
                 ),
                 current.notes.map((note) => messages(note.message)),
             );
-            assert.ok(
-                doc.querySelector("#updates").textContent.includes(pkg.version),
-            );
-            assert.ok(
-                !doc.querySelector("#updates").textContent.includes("1.9.1"),
+            assert.equal(
+                doc.querySelector("#updates .release-heading span").textContent,
+                `v${pkg.version}`,
             );
             const history = doc.querySelector("#history");
             assert.equal(history.hidden, false);
             assert.equal(history.open, false);
             history.querySelector("summary").click();
             assert.equal(history.open, true);
-            assert.ok(history.textContent.includes("1.9.1"));
+            const versions = Array.from(
+                history.querySelectorAll("#history-releases h3"),
+                (node) => node.textContent,
+            );
+            assert.ok(versions.includes("v1.9.1"));
+            assert.ok(!versions.includes(`v${pkg.version}`));
             assert.equal(doc.querySelectorAll("button").length, 0);
             const expected = [
                 "usage",

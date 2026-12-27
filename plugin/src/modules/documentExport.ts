@@ -2,24 +2,31 @@ import { ensureEngine } from "./managedEngine";
 import { getString } from "../utils/locale";
 import { getPref } from "../utils/prefs";
 import { diagnosticFetch } from "./diagnostics";
+import type { LibrarySelection } from "./pdf2zh";
 import { PDF2zhHelperFactory } from "./pdf2zhHelper";
 
-let active: { cancel: () => void; close: () => void } | undefined;
+let active:
+    { parent: Window; cancel: () => void; close: () => void } | undefined;
 
 export type DocumentExportFormat = "md" | "json" | "txt";
 
-export function cancelDocumentExport() {
+export function cancelDocumentExport(window?: Window) {
+    if (window && active?.parent !== window) return;
     active?.cancel();
     active?.close();
 }
 
-export async function exportSelectedDocument(format: DocumentExportFormat) {
+export async function exportSelectedDocument(
+    format: DocumentExportFormat,
+    selection?: LibrarySelection,
+) {
     if (active) return;
-    const parent = Zotero.getMainWindow();
+    const parent = selection?.window ?? Zotero.getMainWindow();
     const formatName = { md: "Markdown", json: "JSON", txt: "TXT" }[format];
     const args = { format: formatName };
     const title = getString("export-format-title", { args });
-    const items = ztoolkit.getGlobal("ZoteroPane").getSelectedItems();
+    const items =
+        selection?.items ?? ztoolkit.getGlobal("ZoteroPane").getSelectedItems();
     if (items.length !== 1) {
         Zotero.alert(parent, title, getString("export-select-one"));
         return;
@@ -42,7 +49,7 @@ export async function exportSelectedDocument(format: DocumentExportFormat) {
                 { method: "POST", headers },
             ).catch(() => {});
     };
-    active = { cancel, close: () => dialog?.window?.close() };
+    active = { parent, cancel, close: () => dialog?.window?.close() };
     try {
         errorKey = "export-invalid-pdf";
         const fileData = await PDF2zhHelperFactory.prepareFileData(
@@ -55,6 +62,7 @@ export async function exportSelectedDocument(format: DocumentExportFormat) {
             "save",
             [[formatName, `*.${format}`]],
             fileData.fileName.replace(/\.pdf$/i, "") + `.${format}`,
+            parent,
         ).open();
         if (!path || controller.signal.aborted) return;
         dialog = new ztoolkit.Dialog(1, 1)

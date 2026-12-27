@@ -496,7 +496,7 @@ test("shutdown drains queued diagnostics and ignores late callbacks before reloa
     );
 });
 
-test("bootstrap waits for addon shutdown before unloading its sandbox", async () => {
+test("bootstrap waits for addon shutdown before releasing chrome resources", async () => {
     let release;
     const gate = new Promise((resolve) => {
         release = resolve;
@@ -511,7 +511,7 @@ test("bootstrap waits for addon shutdown before unloading its sandbox", async ()
             },
         },
         Components: { interfaces: { nsIStringBundleService: {} } },
-        Cu: { unload: () => calls.push("unload") },
+        chromeHandle: { destruct: () => calls.push("destruct") },
     });
     vm.runInContext(
         fs.readFileSync(
@@ -525,7 +525,8 @@ test("bootstrap waits for addon shutdown before unloading its sandbox", async ()
     assert.deepEqual(calls, []);
     release();
     await shutdown;
-    assert.deepEqual(calls, ["unload"]);
+    assert.deepEqual(calls, ["destruct"]);
+    assert.equal(context.chromeHandle, null);
 });
 
 test("export waits for log rotation and retains the disk-only evidence", async () => {

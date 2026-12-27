@@ -559,6 +559,18 @@ test("processWorker resolves pack versions once before submitting the whole batc
     assert.deepEqual(captured[0], captured[1]);
     assert.equal(captured[1].glossaryPacks[0].version, "old");
     assert.equal(captured[1].serverUrl, `${serverUrl}/`);
+    const submitted = [];
+    manager.submitTask = async (item, config) =>
+        submitted.push([item.id, config.trialPages]);
+    await manager.processWorker([{ id: 3 }, { id: 4 }]);
+    await manager.processWorker([{ id: 5 }], "1-3");
+    await manager.processWorker([]);
+    assert.deepEqual(submitted, [
+        [3, undefined],
+        [4, undefined],
+        [5, "1-3"],
+    ]);
+    assert.equal(manager.submission.notice.id, "error-select-item");
 });
 
 test("opening the task window restores bindings before stream state callbacks", async () => {

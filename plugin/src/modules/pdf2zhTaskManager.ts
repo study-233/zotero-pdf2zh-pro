@@ -425,7 +425,7 @@ export class PDF2zhTaskManager {
     private static notifiedImports = new Set<string>();
     private static completionTimer: ReturnType<typeof setTimeout> | undefined;
 
-    static async processWorker(trial?: { item: Zotero.Item; pages: string }) {
+    static async processWorker(items?: Zotero.Item[], trialPages?: string) {
         if (this.submitting) {
             this.openWindow();
             return;
@@ -440,12 +440,11 @@ export class PDF2zhTaskManager {
         this.submission = feedback;
         let submitted = 0;
         try {
-            const selectedItems = trial
-                ? [trial.item]
-                : ztoolkit.getGlobal("ZoteroPane").getSelectedItems();
+            const selectedItems =
+                items ?? ztoolkit.getGlobal("ZoteroPane").getSelectedItems();
             if (!selectedItems.length) throw new NoticeError("no_selection");
             const serverConfig = PDF2zhHelperFactory.getServerConfig();
-            if (trial) serverConfig.trialPages = trial.pages;
+            if (trialPages) serverConfig.trialPages = trialPages;
             if (!serverConfig.apiConfig) throw new NoticeError("no_profile");
             if (!serverConfig.outputModes.length)
                 throw new NoticeError("no_output");

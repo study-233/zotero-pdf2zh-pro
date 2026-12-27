@@ -4,6 +4,7 @@ import { getLocaleID, getString } from "../utils/locale";
 import { createSelectionMenu, selectionMenuStyle } from "./selectionUI";
 import { selectionElement } from "./selectionPopup";
 import { addGlossaryEntry } from "./glossaryStore";
+import { readerWindowOptions } from "./sourceLookup";
 import {
     listFavorites,
     getFavoritesProtection,
@@ -244,7 +245,10 @@ function mount(body: HTMLElement, reader: Reader) {
                 meaning,
                 details,
                 button("回到原文", async () => {
-                    const result = await openFavorite(entry);
+                    const result = await openFavorite(
+                        entry,
+                        readerWindowOptions(reader),
+                    );
                     feedback(
                         result.includes("附件已变化")
                             ? "selection-source-changed"

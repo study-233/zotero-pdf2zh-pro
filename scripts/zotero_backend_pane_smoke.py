@@ -10,7 +10,7 @@ import threading
 import zipfile
 
 from workspace import ROOT, Workspace
-from zotero_acceptance import ZOTERO, bundle_module, write_profile
+from zotero_acceptance import ZOTERO, bundle_module, smoke_manifest, write_profile
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -84,7 +84,7 @@ async function run(rootURI){
         await wait("external replaces managed",()=>el("backend-source").textContent.trim()===EXTERNAL && el("backend-update").hidden && el("backend-follow-row").hidden);
         result.checks.push("external endpoint has no install or update action");
         const sandbox={Zotero, Services, Ci, Cc, IOUtils, PathUtils};
-        Services.scriptloader.loadSubScript(rootURI+"locations.js",sandbox);
+        Services.scriptloader.loadSubScriptWithOptions(rootURI+"locations.js", { target: sandbox, allowUnsafeURL: true });
         const api=sandbox.smokeModule;
         const selected=PathUtils.join(CUSTOM,"自选 install");
         await api.bindNewEngine(selected);
@@ -135,8 +135,8 @@ def run(work, report, xpi):
             for k,v in {'ORIGIN':f'http://127.0.0.1:{host.server_port}','REPORT':str(report),'LANG':locale,'EXPECTED':label,'EXTERNAL':external,'CUSTOM':str(work/locale)}.items():
                 js=js.replace(k,json.dumps(v))
             with zipfile.ZipFile(extensions/(addon+'.xpi'),'w') as z:
-                z.writestr('manifest.json',json.dumps({'manifest_version':2,'name':'Backend pane acceptance','version':'1.0',
-                        'applications':{'zotero':{'id':addon,'update_url':'https://example.invalid/updates.json','strict_min_version':'8.0','strict_max_version':'10.0.*'}}}))
+                manifest = smoke_manifest('Backend pane acceptance', addon, update_url='https://example.invalid/updates.json')
+                z.writestr('manifest.json', json.dumps(manifest))
                 z.writestr('bootstrap.js',js)
                 z.writestr('locations.js',locations)
             cmd=[os.environ.get('ZOTERO_BIN') or ZOTERO]

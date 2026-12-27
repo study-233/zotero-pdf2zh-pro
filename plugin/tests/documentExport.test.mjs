@@ -154,7 +154,7 @@ for (const id of ["original", "translated"]) {
             assert.equal(f.writes.length, 1);
             assert.equal(f.requests.length, 2);
             assert.deepEqual(f.notices, ["export-saved"]);
-            assert.deepEqual(f.pickers[0].slice(1), [
+            assert.deepEqual(f.pickers[0].slice(1, 4), [
                 "save",
                 [[name, `*.${format}`]],
                 `paper.${format}`,
@@ -168,6 +168,23 @@ for (const id of ["original", "translated"]) {
         });
     }
 }
+test("export stays with its originating library window and selection", async () => {
+    const f = await fixture({ wait: true });
+    const window = {};
+    const pending = f.module.exportSelectedDocument("json", {
+        window,
+        items: [{ id: "menu-item" }],
+    });
+    await f.ready;
+    assert.deepEqual(f.reads, ["menu-item"]);
+    assert.equal(f.pickers[0][4], window);
+    f.module.cancelDocumentExport({});
+    assert.equal(f.requests[1].init.signal.aborted, false);
+    f.module.cancelDocumentExport(window);
+    await pending;
+    assert.equal(f.requests[1].init.signal.aborted, true);
+    assert.equal(f.writes.length, 0);
+});
 test("save cancellation and ambiguous selection do not upload", async () => {
     for (const opts of [{ picker: false }, { items: [{}, {}] }]) {
         const f = await fixture(opts);
@@ -254,6 +271,7 @@ test("export submenu commands pass the selected format to the hook", () => {
     );
     assert.equal(submenu.menuType, "submenu");
     assert.equal(submenu.menus.length, 3);
+    const selection = { window: {}, items: [{ id: 17 }] };
     for (const [index, format] of ["md", "json", "txt"].entries()) {
         const menu = submenu.menus[index];
         let label;
@@ -266,11 +284,14 @@ test("export submenu commands pass the selected format to the hook", () => {
         });
         assert.equal(label, `export-format-${format}`);
         assert.equal(menu.menuType, "menuitem");
-        menu.onCommand();
+        menu.onCommand(null, {
+            menuElem: { ownerDocument: { defaultView: selection.window } },
+            items: selection.items,
+        });
     }
     assert.deepEqual(commands, [
-        ["exportDocument", "md"],
-        ["exportDocument", "json"],
-        ["exportDocument", "txt"],
+        ["exportDocument", "md", selection],
+        ["exportDocument", "json", selection],
+        ["exportDocument", "txt", selection],
     ]);
 });
