@@ -295,6 +295,8 @@ jobs:
         uv run --no-project python scripts/build_windows_update_manifest.py --version "$RELEASE_VERSION" --package "$zip" --output dist/windows-update.json
         uv run --no-project python scripts/test_windows_update_manifest.py
         uv run --no-project python scripts/windows_powershell.py scripts/test_windows_package.ps1 -Package "$zip"
+        git archive --format=zip --prefix="zotero-pdf2zh-pro-$RELEASE_VERSION/" \
+          --output="dist/zotero-pdf2zh-pro-$RELEASE_VERSION-source.zip" "$RELEASE_COMMIT"
         git diff --exit-code
     - name: Freeze the previous release for upgrade testing
       shell: pwsh
