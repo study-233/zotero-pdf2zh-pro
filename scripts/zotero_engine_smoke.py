@@ -13,7 +13,7 @@ import zipfile
 
 from managed_engine import health, interpreter, request, locked, version_folder
 from workspace import ROOT, Workspace
-from zotero_acceptance import ZOTERO, bundle_module, check_windows_zotero, smoke_manifest, write_profile
+from zotero_acceptance import ZOTERO, bundle_module, check_windows_zotero, read_smoke_receipt, smoke_manifest, write_profile
 
 HARNESS = r"""
 function install() {}
@@ -21,6 +21,7 @@ function uninstall() {}
 function shutdown() {}
 function startup({rootURI}) { void run(rootURI); }
 async function run(uri) {
+    const publish = result => IOUtils.writeUTF8(RECEIPT, JSON.stringify(result), {tmpPath: RECEIPT + ".tmp"});
     try {
         await Zotero.uiReadyPromise;
         for (let n = 0; !Zotero.pdf2zhpro?.data.locale && n < 200; n++)
@@ -29,9 +30,9 @@ async function run(uri) {
         Services.scriptloader.loadSubScriptWithOptions(uri + 'test.js', { target: sandbox, allowUnsafeURL: true });
         const state = await sandbox.smokeModule.runEngineManager(ROOT_PATH, PORT);
         if (state !== 'ready') throw Error(state);
-        await IOUtils.writeUTF8(RECEIPT, JSON.stringify({version: Zotero.version, abi: Services.appinfo.XPCOMABI, state}));
+        await publish({version: Zotero.version, abi: Services.appinfo.XPCOMABI, state});
     } catch (e) {
-        await IOUtils.writeUTF8(RECEIPT, JSON.stringify({error: String(e), stack: e.stack}));
+        await publish({error: String(e), stack: e.stack});
     } finally { Services.startup.quit(Ci.nsIAppStartup.eAttemptQuit); }
 }
 """
@@ -45,6 +46,20 @@ def stop_owned(root, port):
             request(port, '/internal/managed-replace', (root / 'data/.control-token').read_text().strip())
             with locked(root / 'serving.lock'):
                 pass
+
+
+def migration_python(version):
+    # Match the plugin's interpreter request even on native ARM64 Zotero.
+    return f'cpython-{version}-windows-x86_64-none' if os.name == 'nt' else version
+
+
+def check_windows_engine(folder):
+    platform = subprocess.check_output(
+        [interpreter(folder), '-c', 'import sysconfig; print(sysconfig.get_platform())'],
+        text=True).strip()
+    if platform != 'win-amd64':
+        raise RuntimeError(f'Expected x64 engine wheels, got {platform}')
+    return platform
 
 
 def verify_update(root, port, work, migration_parent):
@@ -140,13 +155,15 @@ def verify_update(root, port, work, migration_parent):
     binding = root.parent / 'pdf2zh-engine-location.json'
     move_env = {**os.environ, 'UV_NO_CONFIG':'1', 'UV_PYTHON_INSTALL_DIR':str(destination / 'python'),
                 'UV_CACHE_DIR':str(destination / 'cache'), 'PYTHONUTF8':'1', 'PYTHONNOUSERSITE':'1'}
-    subprocess.run([uv,'run','--no-project','--managed-python','--python',spec['python'],'--','python',
+    subprocess.run([uv,'run','--no-project','--managed-python','--python',migration_python(spec['python']),'--','python',
                     staged / 'manager.py',destination,staged,uv,'--port',str(port),'--relocate-from',root,
                     '--binding',binding],cwd=staged,env=move_env,check=True,timeout=900)
     assert Path(json.loads(binding.read_bytes())['root']) == destination
     assert health(port) is None
     moved = version_folder(destination, new)
     try:
+        if os.name == 'nt':
+            check_windows_engine(moved)
         subprocess.run([interpreter(moved),moved / 'manager.py','restart',destination,str(port)],check=True,timeout=150)
         assert Path(health(port)['workspace']['path']).resolve() == (destination / 'data').resolve()
         assert any(t['taskId']=='release-compatibility-task' for t in request(port,'/tasks')['tasks'])
@@ -184,10 +201,12 @@ def run(work, report):
     command.extend(['-no-remote', '-profile', profile, '--dataDir', library])
     try:
         with (report / 'zotero.log').open('w') as f:
+            timeout = 1200
+            deadline = time.monotonic() + timeout
             subprocess.run(command,
                            env={**os.environ, 'MOZ_NO_REMOTE': '1'}, stdout=f, stderr=subprocess.STDOUT,
-                           timeout=1200, check=True)
-        result = json.loads(receipt.read_text('utf-8'))
+                           timeout=timeout, check=True)
+        result = read_smoke_receipt(receipt, deadline if os.name == 'nt' else 0)
         if result.get('state') != 'ready':
             raise RuntimeError(result)
         expected_abi = os.environ.get('ZOTERO_EXPECTED_ABI')
@@ -195,12 +214,7 @@ def run(work, report):
             raise RuntimeError(f"Expected {expected_abi} Zotero, got {result['abi']}")
         if os.name == 'nt':
             active = version_folder(root, (root / 'active').read_text().strip())
-            platform = subprocess.check_output(
-                [interpreter(active), '-c', 'import sysconfig; print(sysconfig.get_platform())'],
-                text=True).strip()
-            if platform != 'win-amd64':
-                raise RuntimeError(f'Expected x64 engine wheels, got {platform}')
-            result['enginePlatform'] = platform
+            result['enginePlatform'] = check_windows_engine(active)
         live = health(port)
         assert live['status'] == 'ok' and live['capabilities']['managedEngine']
         assert live['managedOwner'] == (root / 'owner').read_text().strip()

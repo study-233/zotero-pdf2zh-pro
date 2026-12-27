@@ -6,8 +6,9 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from zotero_acceptance import check_windows_zotero, smoke_manifest
+from zotero_acceptance import check_windows_zotero, read_smoke_receipt, smoke_manifest
 from zotero_backend_pane_smoke import read_pane_result
+from zotero_engine_smoke import check_windows_engine, migration_python
 
 
 class WindowsZoteroTests(unittest.TestCase):
@@ -63,6 +64,33 @@ class WindowsZoteroTests(unittest.TestCase):
         for version in ('10.1', '7.0.12'):
             with self.assertRaises(RuntimeError):
                 self.check(version)
+
+
+class WindowsEngineTests(unittest.TestCase):
+    def test_migration_requests_windows_x64_python_only_on_windows(self):
+        with patch('zotero_engine_smoke.os.name', 'nt'):
+            self.assertEqual(migration_python('3.13.15'), 'cpython-3.13.15-windows-x86_64-none')
+        with patch('zotero_engine_smoke.os.name', 'posix'):
+            self.assertEqual(migration_python('3.13.15'), '3.13.15')
+
+    def test_migration_must_keep_the_x64_engine(self):
+        with patch('zotero_engine_smoke.subprocess.check_output',
+                   side_effect=['win-amd64\n', 'win-arm64\n']):
+            self.assertEqual(check_windows_engine(Path('before')), 'win-amd64')
+            with self.assertRaisesRegex(RuntimeError, 'win-arm64'):
+                check_windows_engine(Path('after'))
+
+    def test_late_engine_receipt_uses_remaining_launch_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / 'engine-smoke.json'
+            def publish(_):
+                staging = receipt.with_suffix('.json.tmp')
+                staging.write_text('{"state":"ready"}')
+                staging.replace(receipt)
+
+            with patch('time.monotonic', return_value=1199.875), patch('time.sleep', side_effect=publish) as wait:
+                self.assertEqual(read_smoke_receipt(receipt, 1200)['state'], 'ready')
+                wait.assert_called_once_with(0.125)
 
 
 class PaneReceiptTests(unittest.TestCase):
