@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,20 @@ def inline(workflow, marker):
 
 
 class WorkflowGateTests(unittest.TestCase):
+    def test_renderer_toolchain_uses_matching_llvm_headers_and_caches(self):
+        prepare = (ROOT / "scripts/prepare_windows_build_tools.ps1").read_text(encoding="utf-8")
+        control = (ROOT / "scripts/build_windows_control.ps1").read_text(encoding="utf-8")
+        workflow = (ROOT / ".github/workflows/build-windows-release.yml").read_text(encoding="utf-8")
+        version, = re.findall(r"Join-Path \$CacheRoot 'LLVM-(\d+\.\d+\.\d+)-win64\.exe'", prepare)
+        major = version.split(".")[0]
+        # The Windows runner's MSVC 14.52 headers require Clang 22 or newer.
+        self.assertGreaterEqual(int(major), 22)
+        url = f"https://github.com/llvm/llvm-project/releases/download/llvmorg-{version}/LLVM-{version}-win64.exe"
+        self.assertRegex(prepare, re.escape(f"Get-VerifiedArchive '{url}' $llvmArchive ") + r"'[0-9a-f]{64}'")
+        self.assertIn(f"Join-Path $probeLlvm 'lib/clang/{major}'", control)
+        self.assertIn(f"shared-key: windows-release-llvm-{version}", workflow)
+        self.assertEqual(workflow.count(f"-llvm-{version}-archives-"), 2)
+
     def test_publication_restore_rejects_changed_assets_and_unverified_visibility(self):
         import hashlib
         from pypi_publication import expected_files

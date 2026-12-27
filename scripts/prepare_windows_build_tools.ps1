@@ -9,8 +9,8 @@ function Get-VerifiedArchive([string]$Url, [string]$Path, [string]$Sha256) {
     if ((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -ine $Sha256) { throw "Checksum mismatch: $Url" }
     Move-Item -LiteralPath $temporary -Destination $Path -Force
 }
-$llvmArchive = Join-Path $CacheRoot 'LLVM-21.1.8-win64.exe'
-Get-VerifiedArchive 'https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-win64.exe' $llvmArchive '7a5386c26497db1691f320121e5b113364dd0274b98e55f15f4dbc00c0450113'
+$llvmArchive = Join-Path $CacheRoot 'LLVM-22.1.8-win64.exe'
+Get-VerifiedArchive 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-win64.exe' $llvmArchive '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c'
 # Never execute an expanded tree restored from the shared archive cache.
 $toolsRoot = Join-Path ([IO.Path]::GetTempPath()) ("pdf2zh-renderer-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $toolsRoot | Out-Null

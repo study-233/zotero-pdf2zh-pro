@@ -449,7 +449,7 @@ VERIFY_BUILD
     uv run --no-project python scripts/release_control.py verify-contract "${contract_args[@]}"
 fi
 
-for artifact in "$XPI" "$UPDATE_MANIFEST" "$WINDOWS_PACKAGE" "$WINDOWS_INSTALLER" "${EXTRA_INSTALLERS[@]}" "$WINDOWS_UPDATE_MANIFEST" "$SOURCE_ARCHIVE"; do
+for artifact in "$XPI" "$UPDATE_MANIFEST" "$WINDOWS_PACKAGE" "$WINDOWS_INSTALLER" ${EXTRA_INSTALLERS[@]+"${EXTRA_INSTALLERS[@]}"} "$WINDOWS_UPDATE_MANIFEST" "$SOURCE_ARCHIVE"; do
     [[ -f "$artifact" ]] || die "missing release artifact: $artifact"
 done
 
@@ -524,7 +524,7 @@ if [[ "$PUBLISH_RELEASE" -eq 1 ]]; then
         [[ -n "$REPLACEMENT_BACKUP" ]] || die "Replacement did not record its recovery backup"
     else
         uv run --no-project python scripts/release_control.py publish "$TAG" "$COMMIT" "$NOTES_FILE" \
-            "$XPI" "$UPDATE_MANIFEST" "$WINDOWS_PACKAGE" "$WINDOWS_INSTALLER" "${EXTRA_INSTALLERS[@]}" "$WINDOWS_UPDATE_MANIFEST"
+            "$XPI" "$UPDATE_MANIFEST" "$WINDOWS_PACKAGE" "$WINDOWS_INSTALLER" ${EXTRA_INSTALLERS[@]+"${EXTRA_INSTALLERS[@]}"} "$WINDOWS_UPDATE_MANIFEST"
     fi
 fi
 
@@ -590,12 +590,12 @@ echo "Released $TAG at $COMMIT"
 if [[ -n "$REPLACE_EXISTING" ]]; then
     echo "PyPI distributions preserved from $REPLACE_EXISTING; client source $COMMIT"
 fi
-echo "Artifacts: $XPI $UPDATE_MANIFEST $WINDOWS_PACKAGE $WINDOWS_INSTALLER ${EXTRA_INSTALLERS[*]} $WINDOWS_UPDATE_MANIFEST $SOURCE_ARCHIVE"
+echo "Artifacts: $XPI $UPDATE_MANIFEST $WINDOWS_PACKAGE $WINDOWS_INSTALLER ${EXTRA_INSTALLERS[*]-} $WINDOWS_UPDATE_MANIFEST $SOURCE_ARCHIVE"
 echo "SHA-256:"
 echo "  $XPI_SHA256  $XPI"
 echo "  $UPDATE_SHA256  $UPDATE_MANIFEST"
 echo "  $WINDOWS_SHA256  $WINDOWS_PACKAGE"
 echo "  $WINDOWS_INSTALLER_SHA256  $WINDOWS_INSTALLER"
-for installer in "${EXTRA_INSTALLERS[@]}"; do echo "  $(sha256_file "$installer")  $installer"; done
+for installer in ${EXTRA_INSTALLERS[@]+"${EXTRA_INSTALLERS[@]}"}; do echo "  $(sha256_file "$installer")  $installer"; done
 echo "  $WINDOWS_UPDATE_SHA256  $WINDOWS_UPDATE_MANIFEST"
 echo "  $SOURCE_SHA256  $SOURCE_ARCHIVE"

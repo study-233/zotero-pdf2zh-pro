@@ -205,7 +205,7 @@ jobs:
           # A failed pre-build check must not permanently occupy a dependency
           # cache key with an incomplete target directory.
           cache-on-failure: false
-          shared-key: windows-release
+          shared-key: windows-release-llvm-22.1.8
 
       - name: Cache verified Windows renderer archives
         id: renderer-cache
@@ -213,7 +213,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .tmp/cache/windows-build-archives
-          key: windows-release-slint-1.18.1-skia-153-llvm-21.1.8-archives-v2
+          key: windows-release-slint-1.18.1-skia-153-llvm-22.1.8-archives-v2
 
       - name: Prepare static Slint renderer toolchain
         id: renderer-tools
@@ -493,7 +493,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .tmp/cache/windows-build-archives
-          key: windows-release-slint-1.18.1-skia-153-llvm-21.1.8-archives-v2
+          key: windows-release-slint-1.18.1-skia-153-llvm-22.1.8-archives-v2
 
       - name: Remove the isolated build drive
         if: always() && env.PDF2ZH_WINDOWS_BUILD_ROOT != ''

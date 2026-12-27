@@ -49,7 +49,7 @@ def tool_environment():
     environment.setdefault('SKIA_SOURCE_DIR', str(local / 'skia-source/skia-m153-0.101.2'))
     environment.setdefault('CARGO_TARGET_DIR', str(ROOT / '.tmp/slint-target'))
     if not (Path(environment['LLVM_HOME']) / 'bin/clang-cl.exe').is_file():
-        raise ValueError('LLVM 21 is unavailable; prepare the build tools or use --build-source actions')
+        raise ValueError('LLVM 22 is unavailable; prepare the build tools or use --build-source actions')
     if not (Path(environment['SKIA_SOURCE_DIR']) / 'BUILD.gn').is_file():
         raise ValueError('Skia source is unavailable; prepare the build tools or use --build-source actions')
     return environment

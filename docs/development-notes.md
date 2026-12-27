@@ -125,7 +125,7 @@ Windows 包包含 Rust + Slint Fluent 控制中心、故障恢复脚本、依赖
 ./scripts/build_windows_control.ps1 -RunTests
 ```
 
-框架锁定 Slint 1.18.1，构建脚本准备 LLVM 21.1.8 与固定 Skia 源码及依赖。
+框架锁定 Slint 1.18.1，构建脚本准备 LLVM 22.1.8 与固定 Skia 源码及依赖。
 Windows SDK 的资源编译器嵌入图标、版本、DPI 清单；根目录 `.cargo/config.toml` 启用静态 CRT。
 `src/controller.rs` 管理后台操作与消息，`src/ui.rs` 连接界面状态，`ui/app.slint` 定义布局，
 `src/platform.rs` 管理 Windows 集成。构建同时生成第三方许可清单，打包时缺失即失败。
