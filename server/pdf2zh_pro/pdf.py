@@ -291,7 +291,7 @@ def collect_output_files(
         "mono": getattr(translate_result, "mono_pdf_path", None),
         "dual": getattr(translate_result, "dual_pdf_path", None),
     }
-    files: dict[str, TranslationOutputFile] = {}
+    validated: dict[str, Path] = {}
 
     for output_mode in requested_output_modes:
         selected_path = candidates.get(output_mode)
@@ -307,6 +307,10 @@ def collect_output_files(
         if validate_output is not None:
             validate_output(resolved_path, output_mode)
 
+        validated[output_mode] = resolved_path
+
+    files: dict[str, TranslationOutputFile] = {}
+    for output_mode, resolved_path in validated.items():
         persistent_path = output_dir / resolved_path.name
         if resolved_path != persistent_path:
             shutil.move(resolved_path, persistent_path)

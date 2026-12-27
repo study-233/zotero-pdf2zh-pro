@@ -206,6 +206,32 @@ def _similar(a, b):
     return min(len(a), len(b)) >= 24 and len(a & b) >= 0.70 * max(len(a), len(b))
 
 
+def _covers_hidden_text(before, after):
+    """Do not erase unrelated OCR in figures or numbers absent from the visible layer."""
+    def glyphs(trace, mode):
+        for span in trace:
+            if span["type"] != mode:
+                continue
+            for u, _, _, (l, t, r, b) in span["chars"]:
+                if 0 < u < 0xfffd and chr(u).isalnum():
+                    yield chr(u), int((l + r) // 20), int((t + b) // 20)
+
+    occupied = set()
+    digits = Counter()
+    for char, x, y in glyphs(after, 0):
+        occupied.add((x, y))
+        if char.isdecimal():
+            digits[char] += 1
+    for char, x, y in glyphs(before, 3):
+        if char.isdecimal():
+            digits[char] -= 1
+            if digits[char] < 0:
+                return False
+        if not any((i, j) in occupied for i in (x - 1, x, x + 1) for j in (y - 1, y, y + 1)):
+            return False
+    return True
+
+
 def prepare_input(source: Path, working_dir: Path, check_cancelled, *, should_translate=None) -> Path | None:
     """Reject high-confidence duplicates before translation if repair is unsafe."""
     suspects = []
@@ -283,7 +309,8 @@ def _prepare(source, working_dir, check_cancelled, suspects, should_translate):
                     LOG.info("Page %d: invalid %d -> %d; common text %.3f; chars %d -> %d",
                              after.number + 1, old_bad, bad, len(ocr & words) / max(1, len(ocr), len(words)), expected, count)
                     if (count != expected or any(s["type"] == 3 and s["chars"] for s in new)
-                            or bad > min(old_bad, max(3, count * 0.003)) or not _similar(ocr, words)):
+                            or bad > min(old_bad, max(3, count * 0.003)) or not _similar(ocr, words)
+                            or not _covers_hidden_text(tr, new)):
                         LOG.warning("Double text validation failed on page %d", after.number + 1)
                         return None
                 if max(before.rect.width, before.rect.height) > 2000:

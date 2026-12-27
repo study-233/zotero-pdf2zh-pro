@@ -945,7 +945,7 @@ class PDFCreater:
                 return None
             curve = unit.curve
             state = str(curve.graphic_state.passthrough_per_char_instruction)
-            if " W" in state:
+            if re.search(r"(?:^|\s)W\*?(?=\s|$)", state):
                 return None
             return unit.xobj_id, curve.ctm, curve.relocation_transform, state
 
