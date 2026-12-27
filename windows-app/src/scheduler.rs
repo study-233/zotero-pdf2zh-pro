@@ -583,6 +583,10 @@ mod tests {
 
     struct RecoveryFixture(ProductPaths);
     impl RecoveryFixture {
+        // A single Windows PowerShell process can take tens of seconds to
+        // start on a busy runner. Keep the retry count independent of this.
+        const LAUNCH_BUDGET: Duration = Duration::from_secs(60);
+
         fn new(name: &str) -> Self {
             let root = env::temp_dir().join(format!("pdf2zh-recovery-{}-{name}", std::process::id()));
             let paths = ProductPaths::from_root(root);
@@ -605,9 +609,9 @@ mod tests {
     fn recovery_retries_busy_exit_and_resumes_the_prepared_update() {
         let fixture = RecoveryFixture::new("retry");
         fixture.script(r#"
-$counter = Join-Path $env:PDF2ZH_WINDOWS_APP_ROOT 'attempts.txt'
-$attempt = if (Test-Path -LiteralPath $counter) { [int](Get-Content -Raw -LiteralPath $counter) + 1 } else { 1 }
-Set-Content -LiteralPath $counter -Value $attempt
+$counter = [IO.Path]::Combine($env:PDF2ZH_WINDOWS_APP_ROOT, 'attempts.txt')
+$attempt = if ([IO.File]::Exists($counter)) { [int]([IO.File]::ReadAllText($counter)) + 1 } else { 1 }
+[IO.File]::WriteAllText($counter, [string]$attempt)
 if ($attempt -lt 3) { exit 1618 }
 "#);
         let app = controller::test_handle();
@@ -615,9 +619,12 @@ if ($attempt -lt 3) { exit 1618 }
         write_json(&state_path(&fixture.0), &state).unwrap();
         app.0.runtime.block_on(async {
             let _guard = begin_operation(app.context()).unwrap();
-            // Three real PowerShell launches include process/ownership probes.
-            // Bound the whole retry scenario independently of runner startup speed.
-            tokio::time::timeout(Duration::from_secs(60), recover_installation(&app, &fixture.0)).await.unwrap().unwrap();
+            let budget = RecoveryFixture::LAUNCH_BUDGET * 3 + Duration::from_secs(6);
+            tokio::time::timeout(budget, recover_installation(&app, &fixture.0))
+                .await
+                .unwrap_or_else(|_| panic!("Recovery timed out, attempts: {:?}",
+                    read_trimmed(&fixture.0.app_root.join("attempts.txt"))))
+                .unwrap();
         });
         assert_eq!(read_trimmed(&fixture.0.app_root.join("attempts.txt")).as_deref(), Some("3"));
         assert!(should_apply(&read_state(&fixture.0), false));
@@ -631,16 +638,23 @@ if ($attempt -lt 3) { exit 1618 }
         let error = app.0.runtime.block_on(recover_installation(&app, &fixture.0)).unwrap_err();
         assert_ne!(error, OPERATION_BUSY);
         assert!(error.contains("Injected recovery failure"));
-        fixture.script("exit 1618");
+        fixture.script(r#"
+$counter = [IO.Path]::Combine($env:PDF2ZH_WINDOWS_APP_ROOT, 'exit-attempts.txt')
+[IO.File]::AppendAllText($counter, 'x')
+exit 1618
+"#);
         app.0.runtime.block_on(async {
             let worker = app.clone();
             let stop = app.0.runtime.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 worker.context().exiting.store(true, Ordering::Release);
             });
-            tokio::time::timeout(Duration::from_secs(10), recover_installation(&app, &fixture.0)).await.unwrap().unwrap();
+            let budget = RecoveryFixture::LAUNCH_BUDGET + Duration::from_secs(3);
+            tokio::time::timeout(budget, recover_installation(&app, &fixture.0))
+                .await.expect("Recovery did not stop after exit").unwrap();
             stop.await.unwrap();
         });
+        assert_eq!(read_trimmed(&fixture.0.app_root.join("exit-attempts.txt")).as_deref(), Some("x"));
     }
 
     #[test]
