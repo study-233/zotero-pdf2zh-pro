@@ -25,6 +25,27 @@ def canonicalize_placeholders(source, output):
     return PLACEHOLDER_PATTERN.sub(lambda m: originals.get(normalize_placeholder(m.group()), m.group()), output)
 
 
+_CELL_PUNCTUATION = str.maketrans({
+    "−": "-", "－": "-", "＋": "+", "％": "%", "٪": "%",
+    "．": ".", "，": ".", ",": ".", "٫": ".", "٬": ".",
+})
+_GROUPING_SPACE = re.compile(r"(?<=\d)[\u00a0\u202f\u2009](?=\d{3}(?!\d))")
+_CELL_NUMBER = re.compile(
+    r"(?:[+±-]\s*)?(?:\d+(?:\.\d+)*|(?<!\w)\.\d+)(?:[eE][+-]?\d+)?(?:\s*[%‰])?"
+)
+
+
+def table_numbers(text: str) -> tuple[str, ...]:
+    """Keep ordered values, signs and percent units, allowing localized punctuation."""
+    # Formula IDs are not values. A formula separates its neighbors, whereas a
+    # style boundary may occur inside a value. Compare strings to retain precision.
+    visible = PLACEHOLDER_PATTERN.sub(lambda m: " " if m[0].startswith("{") else "", text)
+    normalized = _GROUPING_SPACE.sub(".", visible.translate(_CELL_PUNCTUATION))
+    return tuple("".join(str(unicodedata.decimal(c)) if c.isdecimal() else c.lower()
+                         for c in match[0] if not c.isspace())
+                 for match in _CELL_NUMBER.finditer(normalized))
+
+
 _STYLE_RUN = re.compile(r"""<style id=['"](\d+)['"]>(.*?)</style>""", re.DOTALL)
 
 
