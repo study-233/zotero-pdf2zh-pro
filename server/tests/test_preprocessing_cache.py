@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import pymupdf
 
@@ -12,6 +13,7 @@ from babeldoc.format.pdf.document_il import il_version_1 as il
 from babeldoc.format.pdf.document_il.frontend.il_creater_active_support import (
     LazyPassthroughInstruction, PassthroughSnapshot,
 )
+from babeldoc.format.pdf.document_il.xml_converter import XMLConverter
 from babeldoc.format.pdf.preprocessing_cache import PreprocessingCache
 from babeldoc.format.pdf.translation_config import TranslationConfig
 from babeldoc.format.pdf.translation_recovery import TranslationRecovery
@@ -42,6 +44,16 @@ class PreprocessingCacheTests(unittest.TestCase):
 
     def save(self):
         self.cache.save(self.document, self.source, {3: {'CropBox': '[0 0 400 500]'}})
+
+    def test_document_json_preserves_unicode_and_lazy_graphics(self):
+        self.document.page[0].pdf_paragraph[0].unicode = '中文 🌍'
+        text = XMLConverter().to_json(self.document)
+        self.assertIn('中文 🌍', text)
+        self.assertTrue(text.endswith('\n'))
+        page = json.loads(text)['page'][0]
+        self.assertEqual(list(page)[:2], ['mediabox', 'cropbox'])
+        paragraph = page['pdf_paragraph'][0]
+        self.assertEqual(paragraph['pdf_style']['graphic_state']['passthrough_per_char_instruction'], '0 g')
 
     def test_checkpoint_is_before_translation_and_preserves_graphics_and_ocr(self):
         self.config.ocr_workaround = True
@@ -94,6 +106,20 @@ class PreprocessingCacheTests(unittest.TestCase):
         self.assertNotIn('sk-secret', exported)
         self.assertFalse(self.cache.path.with_suffix('.tmp').exists())
 
+    def test_nonstandard_json_number_invalidates_checkpoint_before_restore(self):
+        self.save()
+        with ZipFile(self.cache.path) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        document = json.loads(files['document.json'])
+        document['total_pages'] = float('nan')
+        files['document.json'] = json.dumps(document).encode()
+        with ZipFile(self.cache.path, 'w') as archive:
+            for name, data in files.items():
+                archive.writestr(name, data)
+        target = self.root / 'restored.pdf'
+        self.assertIsNone(self.cache.load(target))
+        self.assertFalse(target.exists())
+
     def test_cancellation_preserves_previous_checkpoint(self):
         self.save()
         checkpoint = self.cache.path.read_bytes()
@@ -124,6 +150,7 @@ class PreprocessingCacheTests(unittest.TestCase):
     def test_split_part_identity_ignores_generated_pdf_ids_but_binds_source_and_range(self):
         self.config.preprocessing_source_key = ['original-source-hash', 0, 9]
         first = PreprocessingCache(self.config)
+        self.assertEqual(first.path.name, 'preprocessing-18677de60b9086ac.zip')
         self.source.write_bytes(self.source.read_bytes() + b'\n% regenerated part ID')
         self.assertEqual(first.identity, PreprocessingCache(self.config).identity)
         for key in (['other-source', 0, 9], ['original-source-hash', 10, 19]):

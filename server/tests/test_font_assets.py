@@ -84,6 +84,13 @@ class FontCacheWorkerTests(unittest.TestCase):
 
 
 class FontAssetTests(unittest.IsolatedAsyncioTestCase):
+    def test_existing_offline_package_tag_is_stable(self):
+        files = {"fonts": [{"sha3_256": "1234", "name": "测试.ttf"}]}
+        self.assertEqual(
+            assets.get_offline_assets_tag(files),
+            "64f00a054ab42e069926719b472176a60bd88a828c6ae2590e64e463881e220f",
+        )
+
     def test_rechecks_damaged_record_and_changed_expected_hash(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "font.ttf"

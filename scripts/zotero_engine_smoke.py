@@ -13,7 +13,7 @@ import zipfile
 
 from managed_engine import health, interpreter, request, locked, version_folder
 from workspace import ROOT, Workspace
-from zotero_acceptance import ZOTERO, bundle_module, smoke_manifest, write_profile
+from zotero_acceptance import ZOTERO, bundle_module, check_windows_zotero, smoke_manifest, write_profile
 
 HARNESS = r"""
 function install() {}
@@ -178,6 +178,7 @@ def run(work, report):
                    .replace('RECEIPT', json.dumps(str(receipt))))
     command = [os.environ.get('ZOTERO_BIN') or ZOTERO]
     if os.name == 'nt':
+        check_windows_zotero(command[0], extensions)
         # The Windows launcher otherwise exits while Zotero still owns the profile.
         command.append('-wait-for-browser')
     command.extend(['-no-remote', '-profile', profile, '--dataDir', library])

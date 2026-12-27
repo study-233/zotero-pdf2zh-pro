@@ -1,7 +1,8 @@
 import copy
+import json
+from dataclasses import fields, is_dataclass
 from pathlib import Path
 
-import orjson
 from xsdata.formats.dataclass.context import XmlContext
 from xsdata.formats.dataclass.parsers import XmlParser
 from xsdata.formats.dataclass.serializers import XmlSerializer
@@ -13,10 +14,13 @@ from babeldoc.format.pdf.document_il.frontend.il_creater_active_support import (
 )
 
 
-def _orjson_default(value):
+def document_json_default(value):
     if isinstance(value, LazyPassthroughInstruction):
         return value.materialize()
-    raise TypeError
+    if is_dataclass(value):
+        # Let the encoder visit children without deep-copying the whole PDF.
+        return {field.name: getattr(value, field.name) for field in fields(value)}
+    raise TypeError(f"Unsupported document value: {type(value).__name__}")
 
 
 class XMLConverter:
@@ -48,13 +52,13 @@ class XMLConverter:
         # return self.from_xml(self.to_xml(document))
 
     def to_json(self, document: il_version_1.Document) -> str:
-        return orjson.dumps(
+        return json.dumps(
             document,
-            option=orjson.OPT_APPEND_NEWLINE
-            | orjson.OPT_INDENT_2
-            | orjson.OPT_SORT_KEYS,
-            default=_orjson_default,
-        ).decode()
+            ensure_ascii=False,
+            allow_nan=False,
+            indent=2,
+            default=document_json_default,
+        ) + "\n"
 
     def write_json(self, document: il_version_1.Document, path: str):
         with Path(path).open("w", encoding="utf-8") as f:
