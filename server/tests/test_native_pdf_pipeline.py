@@ -7,7 +7,7 @@ import hashlib
 import json
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -44,7 +44,53 @@ class FixtureLayout:
                 xyxy=np.array([0, 0, rect.width, rect.height]), conf=np.float32(1), cls=0)])
 
 
+@contextmanager
+def fixture_fonts(root):
+    font = pymupdf.Font('china-s')
+    font_path = root / 'fixture.ttf'
+    font_path.write_bytes(font.buffer)
+    metadata = {'ascent': font.ascender * 1000, 'descent': font.descender * 1000, 'encoding_length': 2}
+    families = {key: ['fixture.ttf'] for key in ('normal', 'script', 'fallback', 'base')}
+    with patch('babeldoc.assets.assets.get_font_family', return_value=families), patch(
+            'babeldoc.assets.assets.get_font_and_metadata', return_value=(font_path, metadata)):
+        yield
+
+
 class NativePipelineTests(unittest.TestCase):
+    def test_duplicate_ocr_renders_only_translation_in_target_column(self):
+        from pdf2zh_pro.dual_text import check_output, prepare_input
+        from test_dual_text import paper
+
+        for form in (False, True):
+            with self.subTest(form=form), tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
+                root = Path(directory)
+                source = root / 'input.pdf'
+                paper(source, form=form)
+                original = source.read_bytes()
+                translator = FixtureTranslator()
+                config = TranslationConfig(translator, source, 'en', 'zh-CN', FixtureLayout(),
+                    working_dir=root / 'work', output_dir=root / 'out', auto_extract_glossary=False,
+                    pool_max_workers=1, use_rich_pbar=False, watermark_output_mode=WatermarkOutputMode.NoWatermark)
+                prepared = prepare_input(source, config.working_dir, lambda: None,
+                                         should_translate=config.should_translate_page)
+                self.assertIsNotNone(prepared)
+                config.input_file = prepared
+                config.recovery = TranslationRecovery(root / 'recovery.sqlite3', 'duplicate-ocr')
+                cleanup.callback(config.recovery.close)
+                with fixture_fonts(root):
+                    result = translate(config)
+
+                self.assertEqual(source.read_bytes(), original)
+                for mode, path in [('mono', result.mono_pdf_path), ('dual', result.dual_pdf_path)]:
+                    check_output(path, lambda: None, mode=mode, source=source, config=config)
+                    with pymupdf.open(path) as doc:
+                        target = doc[0].rect
+                        if mode == 'dual':
+                            target.x0 = target.width / 2
+                        content = doc[0].get_text(clip=target)
+                        self.assertIn('论文的翻译结果', content)
+                        self.assertNotIn('quick', content)
+
     def test_page_trial_keeps_physical_page_order_and_translates_only_selected_text(self):
         from pdf2zh_pro.pdf import build_settings_input
         with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
@@ -58,11 +104,6 @@ class NativePipelineTests(unittest.TestCase):
                 doc.save(source)
             pdf = build_settings_input(dict(input_path=str(source), output_dir=str(root), output_modes=['mono', 'dual'],
                 source_lang='en', target_lang='zh-CN', service='openai', trial_pages='2', skip_last_pages=2))['pdf']
-            font = pymupdf.Font('china-s')
-            font_path = root / 'fixture.ttf'
-            font_path.write_bytes(font.buffer)
-            metadata = {'ascent': font.ascender * 1000, 'descent': font.descender * 1000, 'encoding_length': 2}
-            families = {key: ['fixture.ttf'] for key in ('normal', 'script', 'fallback', 'base')}
             translator = FixtureTranslator()
             config = TranslationConfig(translator, source, 'en', 'zh-CN', FixtureLayout(),
                 working_dir=root / 'work', output_dir=root / 'output', pages=pdf['pages'],
@@ -70,8 +111,7 @@ class NativePipelineTests(unittest.TestCase):
                 pool_max_workers=1, use_rich_pbar=False, watermark_output_mode=WatermarkOutputMode.NoWatermark)
             config.recovery = TranslationRecovery(root / "checkpoint.sqlite3", "source-map-test")
             cleanup.callback(config.recovery.close)
-            with patch('babeldoc.assets.assets.get_font_family', return_value=families), patch(
-                    'babeldoc.assets.assets.get_font_and_metadata', return_value=(font_path, metadata)):
+            with fixture_fonts(root):
                 result = translate(config)
             from pdf2zh_pro.pdf import collect_output_files
             from pdf2zh_pro.source_map import write_source_maps
@@ -108,14 +148,7 @@ class NativePipelineTests(unittest.TestCase):
                 document.new_page().insert_text((72, 72), 'This paper presents a novel translation method.')
                 document.new_page().insert_text((72, 72), 'This page is excluded from translation.')
                 document.save(source)
-            font = pymupdf.Font('china-s')
-            font_path = root / 'fixture.ttf'
-            font_path.write_bytes(font.buffer)
-            font_metadata = {'ascent': font.ascender * 1000, 'descent': font.descender * 1000, 'encoding_length': 2}
-            families = {key: ['fixture.ttf'] for key in ('normal', 'script', 'fallback', 'base')}
-            with patch('babeldoc.assets.assets.get_font_family', return_value=families), patch(
-                'babeldoc.assets.assets.get_font_and_metadata', return_value=(font_path, font_metadata)
-            ):
+            with fixture_fonts(root):
                 for attempt in (1, 2):
                     translator = FixtureTranslator()
                     watermark = WatermarkOutputMode.Both if attempt == 1 else WatermarkOutputMode.NoWatermark
