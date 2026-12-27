@@ -1,13 +1,35 @@
 import io
+import os
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from prepare_windows_skia_dependencies import prepare, REQUIRED
 from prepare_windows_skia_source import unpack
 
 
 class SourceTests(unittest.TestCase):
+    def test_dependency_checkouts_support_long_paths_and_reject_missing_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            deps = {'third_party/externals/' + name: 'example.invalid@revision' for name in REQUIRED}
+            (root / 'DEPS').write_text('deps = ' + repr(deps), encoding='utf-8')
+            with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'core.autocrlf',
+                                         'GIT_CONFIG_VALUE_0': 'false'}), \
+                 patch('prepare_windows_skia_dependencies.subprocess.run') as run, \
+                 patch('prepare_windows_skia_dependencies.subprocess.check_output',
+                       side_effect=['revision\n', b'long-shader-name\n']):
+                with self.assertRaisesRegex(ValueError, 'Incomplete Skia dependency'):
+                    prepare(root)
+                env = run.call_args.kwargs['env']
+                self.assertEqual(env['GIT_CONFIG_COUNT'], '2')
+                self.assertEqual(env['GIT_CONFIG_KEY_0'], 'core.autocrlf')
+                self.assertEqual(env['GIT_CONFIG_KEY_1'], 'core.longpaths')
+                self.assertEqual(env['GIT_CONFIG_VALUE_1'], 'true')
+                self.assertEqual(os.environ['GIT_CONFIG_COUNT'], '1')
+
     def archive(self, directory, entries):
         path = Path(directory) / 'source.tar.gz'
         with tarfile.open(path, 'w:gz') as archive:

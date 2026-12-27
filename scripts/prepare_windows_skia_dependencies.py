@@ -22,14 +22,23 @@ def prepare(root: Path):
     subset = root / 'DEPS.windows-controller'
     subset.write_text('deps = ' + repr(deps) + '\n', encoding='utf-8')
     environment = dict(os.environ, GIT_SYNC_DEPS_PATH=str(subset), GIT_SYNC_DEPS_SKIP_EMSDK='1')
+    # SPIRV-Cross contains tracked files longer than MAX_PATH under a CI temp root.
+    # Scope this setting to the child checkouts, preserving inherited Git options.
+    index = int(environment.get('GIT_CONFIG_COUNT', '0'))
+    environment['GIT_CONFIG_COUNT'] = str(index + 1)
+    environment[f'GIT_CONFIG_KEY_{index}'] = 'core.longpaths'
+    environment[f'GIT_CONFIG_VALUE_{index}'] = 'true'
     if not (root / 'bin/gn.exe').is_file():
         subprocess.run([sys.executable, 'bin/fetch-gn'], cwd=root, env=environment, check=True)
     subprocess.run([sys.executable, 'tools/git-sync-deps', '--shallow'], cwd=root, env=environment, check=True)
     for relative, source in deps.items():
         expected = source.rsplit('@', 1)[1]
-        actual = subprocess.check_output(['git', '-C', str(root / relative), 'rev-parse', 'HEAD'], text=True).strip()
+        git = ['git', '-C', str(root / relative)]
+        actual = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True, env=environment).strip()
         if actual != expected:
             raise ValueError(f'Skia dependency revision mismatch: {relative}')
+        if subprocess.check_output([*git, 'ls-files', '--deleted'], env=environment):
+            raise ValueError(f'Incomplete Skia dependency checkout: {relative}')
 
 if __name__ == '__main__':
     prepare(Path(sys.argv[1]))
