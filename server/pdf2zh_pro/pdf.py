@@ -285,7 +285,7 @@ def collect_output_files(
     output_dir: Path,
     requested_output_modes: list[str],
     input_name: str,
-    validate_output: Callable[[Path], None] | None = None,
+    validate_output: Callable[[Path, str], None] | None = None,
 ) -> dict[str, TranslationOutputFile]:
     candidates = {
         "mono": getattr(translate_result, "mono_pdf_path", None),
@@ -305,7 +305,7 @@ def collect_output_files(
             raise FileNotFoundError(f"Translated PDF not found: {resolved_path}")
 
         if validate_output is not None:
-            validate_output(resolved_path)
+            validate_output(resolved_path, output_mode)
 
         persistent_path = output_dir / resolved_path.name
         if resolved_path != persistent_path:
@@ -398,7 +398,10 @@ async def translate_pdf_with_callbacks(
                 metrics_collector.record_stage("Initialization", time.monotonic() - initialization_started_at)
         translation_config.cancel_event = cancel_event
         working_dir = getattr(translation_config, "working_dir", None)
-        prepared = prepare_input(input_path, working_dir, check_cancelled) if working_dir else None
+        prepared = prepare_input(
+            input_path, working_dir, check_cancelled,
+            should_translate=translation_config.should_translate_page,
+        ) if working_dir else None
         if prepared is not None:
             translation_config.input_file = prepared
         translation_config.diagnostic_callback = progress_callback
@@ -562,12 +565,16 @@ async def translate_pdf_with_callbacks(
         finalize_started_at = time.monotonic()
         if result is not None:
             check_chinese = str(payload.get("target_lang", "zh-CN")).lower().startswith("zh")
+
+            def validate_output(path: Path, mode: str) -> None:
+                check_output(path, check_cancelled, mode=mode, source=input_path, config=translation_config)
+
             files = collect_output_files(
                 result,
                 output_dir,
                 output_modes,
                 input_path.name,
-                (lambda path: check_output(path, check_cancelled)) if check_chinese else None,
+                validate_output if check_chinese else None,
             )
             LOGGER.info(
                 "[%s] output ready: %s",

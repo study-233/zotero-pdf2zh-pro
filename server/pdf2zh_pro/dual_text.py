@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pymupdf
 
+from pdf2zh_pro.source_map import output_layout
+
 LOG = logging.getLogger("zotero_pdf2zh_server.translate")
 
 
@@ -204,16 +206,16 @@ def _similar(a, b):
     return min(len(a), len(b)) >= 24 and len(a & b) >= 0.70 * max(len(a), len(b))
 
 
-def prepare_input(source: Path, working_dir: Path, check_cancelled) -> Path | None:
+def prepare_input(source: Path, working_dir: Path, check_cancelled, *, should_translate=None) -> Path | None:
     """Reject high-confidence duplicates before translation if repair is unsafe."""
     suspects = []
-    result = _prepare(source, working_dir, check_cancelled, suspects)
+    result = _prepare(source, working_dir, check_cancelled, suspects, should_translate)
     if result is None and suspects:
         raise RuntimeError(f"第 {suspects[0]} 页检测到大面积双层文字，无法安全还原，已在翻译前停止。原文件未变。")
     return result
 
 
-def _prepare(source, working_dir, check_cancelled, suspects):
+def _prepare(source, working_dir, check_cancelled, suspects, should_translate):
     try:
         target = Path(working_dir) / "single-layer" / source.name
         with pymupdf.open(source) as doc:
@@ -225,6 +227,8 @@ def _prepare(source, working_dir, check_cancelled, suspects):
             votes = defaultdict(Counter)
             for page in doc:
                 check_cancelled()
+                if should_translate is not None and not should_translate(page.number + 1):
+                    continue
                 tr = page.get_texttrace()
                 if not any(s["type"] == 3 and s["chars"] for s in tr):
                     continue
@@ -250,6 +254,7 @@ def _prepare(source, working_dir, check_cancelled, suspects):
             # A shared form must never lose the only OCR layer of another page.
             if forms:
                 for page in doc:
+                    check_cancelled()
                     if page.number not in pages:
                         forms.difference_update(item[0] for item in page.get_xobjects())
                 for ref in forms:
@@ -293,11 +298,20 @@ def _prepare(source, working_dir, check_cancelled, suspects):
         return None
 
 
-def check_output(path, check_cancelled):
+def check_output(path, check_cancelled, *, mode, source, config):
     """Reject dense cross-script collisions, ignoring ordinary math kerning."""
-    with pymupdf.open(path) as pdf:
-        for page in pdf:
+    with pymupdf.open(source) as original:
+        widths = []
+        for page in original:
             check_cancelled()
+            widths.append(page.rect.width)
+    with pymupdf.open(path) as pdf:
+        layout, split = output_layout(widths, pdf, config, mode)
+        for page, number in zip(pdf, layout):
+            check_cancelled()
+            if number < 0 or not config.should_translate_page(number):
+                continue
+            boundary = split[page.number] if split else None
             grid = defaultdict(list)
             chinese = []
             for span in page.get_texttrace():
@@ -307,6 +321,10 @@ def check_output(path, check_cancelled):
                     l, t, r, b = box
                     if r - l < 1 or b - t < 2:
                         continue
+                    if boundary is not None:
+                        on_left = (l + r) / 2 < abs(boundary)
+                        if on_left == (boundary > 0):  # Original-language column.
+                            continue
                     key = int((l + r) // 24), int((t + b) // 24)
                     if 0x3400 <= u <= 0x9fff or 0xf900 <= u <= 0xfaff:
                         chinese.append((key, box))
@@ -322,4 +340,4 @@ def check_output(path, check_cancelled):
                        for x0, y0, x1, y1 in grid.get((i, j), ())):
                     hits.append(int(t // 12))
             if len(hits) >= max(24, len(chinese) * 0.10) and len(set(hits)) >= 4:
-                raise RuntimeError(f"第 {page.number + 1} 页检测到大面积中英文叠印，已拦截异常译文，原文件未变。")
+                raise RuntimeError(f"第 {number} 页检测到大面积中英文叠印，已拦截异常译文，原文件未变。")

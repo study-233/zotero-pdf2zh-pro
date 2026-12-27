@@ -201,18 +201,63 @@ class DuplicateTextTests(unittest.TestCase):
                     page.insert_text((40, y), "中文译文测试内容", fontname="china-s")
                     page.insert_text((40 + offset, y), "Original text here")
                 doc.save(self.source)
-            result = SimpleNamespace(dual_pdf_path=self.source)
+            result = SimpleNamespace(mono_pdf_path=self.source)
 
             def collect():
-                return collect_output_files(result, out, ["dual"], "input.pdf",
-                                            lambda path: dual_text.check_output(path, lambda: None))
+                def validate(path, mode):
+                    dual_text.check_output(path, lambda: None, mode=mode, source=self.source,
+                                           config=SimpleNamespace(should_translate_page=lambda n: True))
+                return collect_output_files(result, out, ["mono"], "input.pdf", validate)
 
             if offset:
-                self.assertTrue(collect()["dual"].output_path.is_file())
+                self.assertTrue(collect()["mono"].output_path.is_file())
             else:
                 with self.assertRaisesRegex(RuntimeError, "第 1 页"):
                     collect()
                 self.assertTrue(self.source.exists())
+
+    def test_trial_ignores_unrecoverable_overlay_on_an_unselected_page(self):
+        paper(self.source, anonymous=True, rows=9, mixed=True)
+        with patch.object(dual_text, "_restore_fonts", return_value=None):
+            result = prepare_input(self.source, self.root, lambda: None, should_translate=lambda n: n == 2)
+        self.assertIsNone(result)
+
+    def test_output_guard_checks_only_translated_pages_and_columns(self):
+        # Make an overlapping source and a clean translation, then swap them.
+        with pymupdf.open() as pdf:
+            for _ in range(2):
+                pdf.new_page(width=240, height=200)
+            pdf.save(self.source)
+        out = self.root / "result.pdf"
+        for layout in ("mono", "parallel", "alternating"):
+            for first in (True, False):
+                for bad_translation in (True, False):
+                    with self.subTest(layout=layout, first=first, bad_translation=bad_translation):
+                        config = SimpleNamespace(should_translate_page=lambda n: n == 2,
+                                                 dual_translate_first=first,
+                                                 use_alternating_pages_dual=layout == "alternating")
+                        mode = "mono" if layout == "mono" else "dual"
+                        with pymupdf.open() as pdf:
+                            for source_page in (1, 2):
+                                page = pdf.new_page(width=480 if layout == "parallel" else 240, height=200)
+                                for i in range(1 if layout == "mono" else 2):
+                                    if i and layout == "alternating":
+                                        page = pdf.new_page(width=240, height=200)
+                                    translated = layout == "mono" or (i == 0) == first
+                                    if source_page == 1 or translated == bad_translation:
+                                        x = 40 + (240 * i if layout == "parallel" else 0)
+                                        for y in range(50, 150, 20):
+                                            page.insert_text((x, y), "中文译文测试内容", fontname="china-s")
+                                            page.insert_text((x, y), "Original text here")
+                            pdf.save(out)
+
+                        def validate():
+                            dual_text.check_output(out, lambda: None, mode=mode, source=self.source, config=config)
+                        if bad_translation:
+                            with self.assertRaisesRegex(RuntimeError, "第 2 页"):
+                                validate()
+                        else:
+                            validate()
 
     def test_ordinary_document_does_not_create_a_copy(self):
         with pymupdf.open() as doc:
