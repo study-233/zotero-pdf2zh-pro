@@ -1743,7 +1743,7 @@ requires-dist = [
     { name = "charset-normalizer", specifier = ">=2.0.0" },
     { name = "cryptography", specifier = ">=46.0.7" },
     { name = "deepl" },
-    { name = "filelock", specifier = ">=4.2.1,<5" },
+    { name = "filelock", specifier = ">=4.3.0,<5" },
     { name = "flask", specifier = ">=3.1.0,<4" },
     { name = "fonttools" },
     { name = "freetype-py", specifier = ">=2.5.1" },
