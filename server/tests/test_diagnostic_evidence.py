@@ -28,19 +28,21 @@ class EvidenceTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
         self.ledger = EvidenceLedger(self.directory, 'task-one', 3)
-        self.addCleanup(self.close_fixture_ledger)
+        self.addCleanup(self.close_fixture_ledger, self.ledger, 'failed')
         self.collector = TaskMetricsCollector(task_id='task-one', provider='openai', model='test-model',
                                               clock=lambda: 100, evidence=self.ledger)
 
-    def close_fixture_ledger(self):
-        # Product close() has a short latency budget and can leave its worker
-        # finishing SQLite shutdown. A fixture must join before deleting files.
-        self.ledger.close('failed')
-        self.ledger._thread.join(timeout=5)
-        self.assertFalse(self.ledger._thread.is_alive(), 'Fixture evidence writer did not stop')
+    def close_fixture_ledger(self, ledger, status, *, timeout=5, **kwargs):
+        # A slow test disk can exceed the product's one-second shutdown budget.
+        # Allow the fixture to flush before judging its contents, then wait for
+        # SQLite to release the files before reading, reopening or removing them.
+        ledger.close(status, timeout=timeout, **kwargs)
+        ledger._thread.join(timeout=5)
+        self.assertFalse(ledger._thread.is_alive(), 'Fixture evidence writer did not stop')
+        return ledger.health()
 
     def finish(self, status='incomplete', **kwargs):
-        self.ledger.close(status, **kwargs)
+        self.close_fixture_ledger(self.ledger, status, **kwargs)
         return read_evidence(self.directory, 'task-one', 3, status)
 
     def test_partial_batch_retry_and_fallback_keep_parent_operation_and_rejections(self):
@@ -146,7 +148,7 @@ class EvidenceTests(unittest.TestCase):
         first = self.finish('failed')
         later = EvidenceLedger(self.directory, 'task-one', 4)
         later.paragraphs([{'paragraphRef': ref, 'paragraphState': 'succeeded', 'outcomeSource': 'checkpoint'}])
-        later.close('completed')
+        self.close_fixture_ledger(later, 'completed')
         graph = read_evidence(self.directory, 'task-one', 4, 'completed')
         self.assertEqual({row['attempt'] for row in graph['executions']}, {3, 4})
         self.assertNotEqual(first['executions'][0]['executionId'], later.execution_id)
@@ -276,7 +278,7 @@ class EvidenceTests(unittest.TestCase):
         with patch('diagnostic_evidence.MAX_EXECUTIONS', 2):
             for attempt in range(4, 7):
                 ledger = EvidenceLedger(self.directory, 'task-one', attempt)
-                ledger.close('completed')
+                self.close_fixture_ledger(ledger, 'completed')
         graph = read_evidence(self.directory, 'task-one', 6, 'completed')
         self.assertEqual(len(graph['executions']), 2)
         self.assertEqual(graph['omittedExecutions'], 2)
@@ -299,7 +301,7 @@ class EvidenceTests(unittest.TestCase):
         with closing(sqlite3.connect(self.directory / FILENAME)) as connection, connection:
             connection.execute("UPDATE metadata SET value='2' WHERE key='version'")
         newer = EvidenceLedger(self.directory, 'task-one', 4)
-        health = newer.close('failed')
+        health = self.close_fixture_ledger(newer, 'failed')
         self.assertGreater(health['storageErrors'], 0)
         with closing(sqlite3.connect(self.directory / FILENAME)) as connection:
             self.assertEqual(connection.execute("SELECT value FROM metadata WHERE key='version'").fetchone()[0], '2')
