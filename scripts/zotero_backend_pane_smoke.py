@@ -11,7 +11,7 @@ import time
 import zipfile
 
 from workspace import ROOT, Workspace
-from zotero_acceptance import ZOTERO, bundle_module, check_windows_zotero, smoke_manifest, write_profile
+from zotero_acceptance import ZOTERO, bundle_module, check_windows_zotero, read_smoke_receipt, smoke_manifest, write_profile
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -111,19 +111,10 @@ async function run(rootURI){
 
 
 def read_pane_result(receipt, deadline):
-    # A Windows launcher can return success before the browser writes the result.
-    while True:
-        try:
-            result = json.loads(receipt.read_bytes())
-        except FileNotFoundError:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f'No Zotero pane receipt for {receipt.stem} before deadline') from None
-            time.sleep(min(0.2, remaining))
-            continue
-        if result['passed'] is not True:
-            raise RuntimeError(result)
-        return result
+    result = read_smoke_receipt(receipt, deadline)
+    if result['passed'] is not True:
+        raise RuntimeError(result)
+    return result
 
 
 def run(work, report, xpi):

@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 
 from workspace import ROOT
@@ -51,6 +52,18 @@ def check_windows_zotero(binary, extensions):
         candidate = actual[:len(upper)] if maximum.endswith(".*") else actual
         if actual < lower or candidate > upper:
             raise RuntimeError(f"Zotero {version} cannot load {xpi.name} (requires {minimum} to {maximum})")
+
+
+def read_smoke_receipt(receipt, deadline):
+    """A Windows launcher can return before the browser publishes its atomic receipt."""
+    while True:
+        try:
+            return json.loads(receipt.read_bytes())
+        except FileNotFoundError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'No Zotero receipt for {receipt.stem} before deadline') from None
+            time.sleep(min(0.2, remaining))
 
 
 def write_profile(profile, library, overrides=None):
