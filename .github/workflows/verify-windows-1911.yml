@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-verify-1911
+  group: windows-verify-1911-extended
   cancel-in-progress: true
 
 jobs:
@@ -25,6 +25,8 @@ jobs:
       - uses: astral-sh/setup-uv@v8.3.2
         with:
           python-version: "3.13"
+      - name: Verify launcher receipt and Python selection tests
+        run: uv run --no-project python -m unittest discover -s scripts -p test_zotero_acceptance.py
       - name: Windows script and transaction checks
         shell: pwsh
         run: |
@@ -179,3 +181,173 @@ jobs:
             Get-ChildItem '.local-dev/reports' -Recurse -Include 'engine-smoke.json','zh-CN.json','en-US.json' |
               ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName }
           }
+
+  windows-installation:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: read
+    env:
+      RELEASE_VERSION: 1.9.11
+      RELEASE_COMMIT: ${{ github.sha }}
+      PDF2ZH_VALIDATION_COMMIT: ${{ github.sha }}
+      PDF2ZH_WINDOWS_PORT: '18890'
+      UV_DEFAULT_INDEX: https://pypi.org/simple
+      PYTHONUTF8: '1'
+    steps:
+    - name: Use consistent line endings
+      run: git config --global core.autocrlf false
+    - name: Checkout exact validation branch commit
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Configure isolated Windows installation
+      shell: pwsh
+      run: |
+        # Avoid runner profile 8.3 aliases so temporary-path assertions use canonical paths.
+        $testTemp = Join-Path $env:RUNNER_TEMP 'pdf2zh-tests-temp'
+        New-Item -ItemType Directory -Force -Path $testTemp | Out-Null
+        "TEMP=$testTemp" >> $env:GITHUB_ENV
+        "TMP=$testTemp" >> $env:GITHUB_ENV
+        "TMPDIR=$($testTemp.Replace('\', '/'))" >> $env:GITHUB_ENV
+        "PDF2ZH_VALIDATION_PLAN=$env:RUNNER_TEMP/validation-plan.json" >> $env:GITHUB_ENV
+        "PDF2ZH_STANDARD_RECEIPT=$env:RUNNER_TEMP/standard-validation.json" >> $env:GITHUB_ENV
+        "UV_TOOL_DIR=$env:RUNNER_TEMP\uv-tools" >> $env:GITHUB_ENV
+        "UV_TOOL_BIN_DIR=$env:RUNNER_TEMP\uv-bin" >> $env:GITHUB_ENV
+        # seed_install only copies into a sibling of the cache under the repository's .tmp.
+        "PDF2ZH_WINDOWS_APP_ROOT=$env:GITHUB_WORKSPACE\.tmp\runs\ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT\安装 with spaces" >> $env:GITHUB_ENV
+        "PDF2ZH_WINDOWS_REGISTRY_KEY=HKCU:\Software\zotero-pdf2zh-pro-ci-$env:GITHUB_RUN_ID" >> $env:GITHUB_ENV
+        "PDF2ZH_WINDOWS_START_MENU_DIR=$env:RUNNER_TEMP\start-menu\zotero-pdf2zh-pro" >> $env:GITHUB_ENV
+        "PDF2ZH_DATA_DIR=$env:RUNNER_TEMP\server-test-data" >> $env:GITHUB_ENV
+    - name: Setup Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: 20
+    - name: Setup pnpm
+      uses: pnpm/action-setup@v6
+      with:
+        version: 10.34.5
+    - name: Setup uv and Python 3.13
+      uses: astral-sh/setup-uv@v8.3.2
+      with:
+        version: 0.12.10
+        python-version: '3.13'
+        enable-cache: false
+    - name: Verify committed versions
+      shell: bash
+      run: uv run --no-project python scripts/check_release_artifacts.py "$RELEASE_VERSION" "$RELEASE_COMMIT"
+    - name: Setup Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: stable-x86_64-pc-windows-msvc
+        targets: x86_64-pc-windows-msvc
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: windows-app
+        cache-on-failure: false
+        shared-key: windows-release-llvm-22.1.8
+        save-if: ${{ false }}
+    - name: Cache verified Windows renderer archives
+      id: renderer-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: .tmp/cache/windows-build-archives
+        key: windows-release-slint-1.18.1-skia-153-llvm-22.1.8-archives-v2
+    - name: Prepare static Slint renderer toolchain
+      id: renderer-tools
+      shell: pwsh
+      run: |
+        & "$env:GITHUB_WORKSPACE/scripts/prepare_windows_build_tools.ps1" -CacheRoot "$env:GITHUB_WORKSPACE/.tmp/cache/windows-build-archives"
+    - name: Use a short Windows build path
+      shell: pwsh
+      run: |
+        if (Test-Path 'P:\') { throw 'The isolated build drive is already occupied' }
+        subst.exe P: $env:GITHUB_WORKSPACE
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        'PDF2ZH_WINDOWS_BUILD_ROOT=P:\' >> $env:GITHUB_ENV
+    - name: Build test XPI and frozen service packages
+      shell: bash
+      run: |
+        set -euo pipefail
+        uv --directory server lock --locked
+        uv build server --out-dir server/dist --no-sources
+        uv run --no-project python scripts/check_pypi_artifacts.py server/dist "$RELEASE_VERSION"
+        pnpm --dir plugin install --frozen-lockfile
+        pnpm --dir plugin build
+    - name: Compile and test the x64 control center and installer
+      shell: bash
+      run: |
+        set -euo pipefail
+        uv run --no-project python scripts/windows_powershell.py scripts/build_windows_control.ps1
+        uv run --no-project python scripts/windows_powershell.py scripts/build_windows_control.ps1 -RunTests
+    - name: Verify disposable installer, update package and startup
+      shell: bash
+      run: |
+        set -euo pipefail
+        zip=dist/zotero-pdf2zh-pro-windows-x64.zip
+        uv run --no-project python scripts/build_windows_package.py --version "$RELEASE_VERSION"
+        uv run --no-project python scripts/build_windows_installer.py --version "$RELEASE_VERSION"
+        uv run --no-project python scripts/test_windows_installer.py
+        uv run --no-project python scripts/build_windows_update_manifest.py --version "$RELEASE_VERSION" --package "$zip" --output dist/windows-update.json
+        uv run --no-project python scripts/test_windows_update_manifest.py
+        uv run --no-project python scripts/windows_powershell.py scripts/test_windows_package.ps1 -Package "$zip"
+        git diff --exit-code
+    - name: Freeze the previous release for upgrade testing
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        uv run --no-project python scripts/release_control.py plan $env:RELEASE_VERSION $env:RELEASE_COMMIT $env:PDF2ZH_VALIDATION_PLAN --full
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $plan=Get-Content -Raw $env:PDF2ZH_VALIDATION_PLAN | ConvertFrom-Json
+        if ($plan.previousVersion -ne '1.9.10' -or $plan.lifecycle -ne 'extended') { throw 'Unexpected baseline or coverage' }
+    - name: Fresh installed Python 3.13 runtime and OCR
+      shell: pwsh
+      run: |
+        $venv = Join-Path $env:RUNNER_TEMP 'release-runtime'
+        uv venv --python 3.13 $venv
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $python = Join-Path $venv 'Scripts\python.exe'
+        $wheel = "server/dist/zotero_pdf2zh_pro-$env:RELEASE_VERSION-py3-none-any.whl"
+        uv pip install --python $python $wheel
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $python scripts/check_installed_runtime.py $env:RELEASE_VERSION
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Verify installed startup and upgrade
+      shell: powershell
+      run: |
+        if ($PSVersionTable.PSVersion.Major -ne 5) { throw 'PowerShell 5.1 is required' }
+        $wheel = (Resolve-Path "server/dist/zotero_pdf2zh_pro-$env:RELEASE_VERSION-py3-none-any.whl").Path
+        $plan=Get-Content -Raw -Encoding utf8 -LiteralPath $env:PDF2ZH_VALIDATION_PLAN|ConvertFrom-Json
+        $smokeOnly = $plan.lifecycle -eq 'standard'
+        & scripts/test_windows_lifecycle.ps1 -WindowsPackage 'dist/zotero-pdf2zh-pro-windows-x64.zip' -PackageSource $wheel -SmokeOnly:$smokeOnly
+        if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+    - name: Verify real downloads and progress with the release controller
+      shell: pwsh
+      run: |
+        $progressPackage = Join-Path $env:RUNNER_TEMP 'progress-package'
+        Expand-Archive -LiteralPath 'dist/zotero-pdf2zh-pro-windows-x64.zip' -DestinationPath $progressPackage
+        $env:PDF2ZH_TEST_CONTROL = Join-Path $progressPackage 'zotero-pdf2zh-pro.exe'
+        $env:PDF2ZH_TEST_UV = (Get-Command uv).Source
+        $env:PDF2ZH_TEST_PYTHON = (uv python find 3.13 | Out-String).Trim()
+        $env:PDF2ZH_TEST_VERSION = $env:RELEASE_VERSION
+        uv run --no-project python scripts/test_windows_uv_progress.py
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Test 1.9.10 to 1.9.11 with retained user data
+      shell: pwsh
+      run: |
+        python scripts/windows_powershell.py scripts/test_windows_release_extended.ps1 -Version $env:RELEASE_VERSION -Plan $env:PDF2ZH_VALIDATION_PLAN -SkipLifecycle
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Check local package consistency without uploading files
+      shell: bash
+      run: |
+        set -euo pipefail
+        uv run --no-project python scripts/check_release_artifacts.py "$RELEASE_VERSION" "$RELEASE_COMMIT" --collect
+        sha256sum dist/*.exe dist/*.zip
+        git diff --exit-code
