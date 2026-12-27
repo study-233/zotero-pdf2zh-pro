@@ -4,7 +4,7 @@
 
 # zotero-pdf2zh-pro
 
-在 Zotero 8–10 中翻译 PDF、对照阅读和划词查义。
+在 Zotero 8–11 中翻译 PDF、对照阅读和划词查义。
 
 [![Release 资源总下载量](https://img.shields.io/github/downloads/study-233/zotero-pdf2zh-pro/total?label=%E6%80%BB%E4%B8%8B%E8%BD%BD%E9%87%8F)](https://github.com/study-233/zotero-pdf2zh-pro/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/study-233/zotero-pdf2zh-pro?style=flat&label=Stars)](https://github.com/study-233/zotero-pdf2zh-pro/stargazers)
@@ -125,4 +125,4 @@
 本项目采用 **AGPL-3.0-or-later**，保留上游项目与第三方组件的许可证及归属。
 详见 [LICENSE](LICENSE) 和 [第三方声明](server/THIRD_PARTY_NOTICES.md)。
 
-[release-version]: # (<!-- release-version --> `1.9.9`)
+[release-version]: # (<!-- release-version --> `1.9.10`)

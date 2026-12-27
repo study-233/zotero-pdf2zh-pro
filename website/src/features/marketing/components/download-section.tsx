@@ -34,7 +34,7 @@ export function DownloadSection({ version }: { version: string }) {
           <div className="download-row">
             <div>
               <h3>Zotero 插件</h3>
-              <p>Zotero 8–10 · XPI</p>
+              <p>Zotero 8–11 · XPI</p>
             </div>
             <a
               className="download-action"
