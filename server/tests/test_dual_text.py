@@ -216,6 +216,35 @@ class DuplicateTextTests(unittest.TestCase):
                     collect()
                 self.assertTrue(self.source.exists())
 
+    def test_keep_independent_hidden_text_on_a_page_with_duplicate_body(self):
+        for text, point in (("Figure note", (20, 200)), ("1974", (20, 55))):
+            with self.subTest(text=text):
+                paper(self.source)
+                combined = self.root / (text + ".pdf")
+                with pymupdf.open(self.source) as doc:
+                    doc[0].insert_text(point, text, render_mode=3)
+                    doc.save(combined)
+                self.assertIsNone(prepare_input(combined, self.root, lambda: None))
+
+    def test_all_requested_outputs_pass_validation_before_any_move(self):
+        from pdf2zh_pro.pdf import collect_output_files
+
+        out = self.root / "out"
+        out.mkdir()
+        mono, dual = self.root / "mono.pdf", self.root / "dual.pdf"
+        mono.touch()
+        dual.touch()
+
+        def validate(path, mode):
+            if mode == "dual":
+                raise RuntimeError("bad result")
+
+        result = SimpleNamespace(mono_pdf_path=mono, dual_pdf_path=dual)
+        with self.assertRaisesRegex(RuntimeError, "bad result"):
+            collect_output_files(result, out, ["mono", "dual"], "input.pdf", validate)
+        self.assertTrue(mono.is_file() and dual.is_file())
+        self.assertEqual(list(out.iterdir()), [])
+
     def test_trial_ignores_unrecoverable_overlay_on_an_unselected_page(self):
         paper(self.source, anonymous=True, rows=9, mixed=True)
         with patch.object(dual_text, "_restore_fonts", return_value=None):

@@ -77,6 +77,12 @@ class VectorGraphicsTests(unittest.TestCase):
         self.assertEqual(content.count(b"/Alpha gs"), 1)
         self.assertEqual(content.split().count(b"f"), 1000)
 
+    def test_clipping_at_a_token_boundary_is_not_grouped(self):
+        for state in ("W n", "W* n", "0 0 4 5 re\nW n"):
+            with self.subTest(state=state):
+                content, _ = streams([mark(0, state), mark(1, state)])
+                self.assertEqual(content.count(state.encode()), 2)
+
     def test_paint_order_transparency_and_stream_boundaries(self):
         clip = "0 0 17 17 re W n 1 0 0 rg"
         paint = "0 1 0 rg 10 10 8 8 re f"
