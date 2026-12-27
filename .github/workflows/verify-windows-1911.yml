@@ -1,0 +1,181 @@
+name: Verify Windows 1.9.11
+
+on:
+  push:
+    branches: ['codex/verify-windows-1.9.11']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-verify-1911
+  cancel-in-progress: true
+
+jobs:
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+    # Native compilation belongs to local development or the release build.
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v8.3.2
+        with:
+          python-version: "3.13"
+      - name: Windows script and transaction checks
+        shell: pwsh
+        run: |
+          python scripts/windows_powershell.py scripts/check_windows_scripts.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/windows_powershell.py scripts/test_windows_shortcuts.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/windows_powershell.py scripts/test_windows_runtime.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/windows_powershell.py scripts/test_windows_cleanup.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/windows_powershell.py scripts/test_windows_build_tools.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Windows progress, uninstall and artifact guard tests
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path .tmp | Out-Null
+          uv run --no-project python scripts/test_windows_progress.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --no-project python -m unittest discover -s scripts -p 'test_dev.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($test in @('test_windows_powershell.py', 'test_release_cleanup.py', 'test_release_control.py', 'test_release_validation.py', 'test_release_validation_routing.py', 'test_windows_uninstall.py', 'test_windows_pe.py', 'test_windows_slint_gate.py', 'test_prepare_windows_skia_source.py')) {
+            uv run --no-project python "scripts/$test"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+  codex-native:
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v8.3.2
+        with:
+          python-version: "3.13"
+      - name: Test native Codex discovery and process cleanup without accounts
+        working-directory: server
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-project --with psutil python -m unittest discover -s tests -p test_codex_discovery.py
+          uv run --no-project --with psutil python -m unittest discover -s tests -p test_codex_client.py
+
+      - name: Test native ChatGPT credential lifecycle without accounts
+        working-directory: server
+        shell: bash
+        run: uv run --no-project --with httpx --with cryptography python -m unittest discover -s tests -p test_chatgpt_auth.py
+
+      - name: Test diagnostic evidence storage and offline analysis without providers
+        working-directory: server
+        run: uv run --no-project python -m unittest discover -s tests -p test_diagnostic_evidence.py
+
+      - name: Test native PDF engine, historical data and attachment exports
+        working-directory: server
+        env:
+          PYTHONUTF8: '1'
+          PDF2ZH_DATA_DIR: ${{ runner.temp }}/pdf2zh-test-data
+          PDF2ZH_TRANSLATION_CACHE_DIR: ${{ runner.temp }}/pdf2zh-test-cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --locked
+          uv run --locked python -m unittest discover -s tests -p test_native_pdf_pipeline.py
+          uv run --locked python -m unittest discover -s tests -p test_legacy_runtime_compat.py
+          uv run --locked python -m unittest discover -s tests -p test_document_export.py
+          uv run --locked python -m unittest discover -s tests -p test_core_boundaries.py
+          uv run --locked python -m unittest discover -s tests -p test_recovery_storage.py
+
+  windows-xpi-engine:
+    name: windows-xpi-engine (${{ matrix.runner }}, ${{ matrix.zotero }}, ${{ matrix.abi }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            zotero: win-x64-zip
+            abi: x86_64
+            sha256: 29d1c72b258d757e64a30f6c7efe166a8b923928c8c4d6be3e4cd2b637bd247c
+          - runner: windows-11-arm
+            zotero: win-arm64-zip
+            abi: aarch64
+            sha256: a369eb4c51ba79457c290fc280d4db9894ddcc60e800ee09543c12fa5835dd21
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.34.5
+          package_json_file: plugin/package.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Build the universal XPI
+        working-directory: plugin
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Select native Rust for ARM64 installer tests
+        if: matrix.abi == 'aarch64'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-aarch64-pc-windows-msvc
+      - name: Test native installer payload handling
+        run: cargo test --locked --release --manifest-path windows-app/Cargo.toml --no-default-features --bin zotero-pdf2zh-pro-setup
+      - name: Verify first install, idle upgrade and data retention in ${{ matrix.zotero }}
+        env:
+          ZOTERO_EXPECTED_ABI: ${{ matrix.abi }}
+          ZOTERO_PLATFORM: ${{ matrix.zotero }}
+          # Stable Zotero enforces strict_max_version on both the plugin and test harness.
+          ZOTERO_VERSION: '11.0'
+          ZOTERO_SHA256: ${{ matrix.sha256 }}
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'zotero.zip'
+          $folder = Join-Path $env:RUNNER_TEMP 'zotero'
+          $platform = $env:ZOTERO_PLATFORM -replace '-zip$', ''
+          $version = $env:ZOTERO_VERSION
+          Write-Host "Testing Zotero $version ($platform)"
+          Invoke-WebRequest "https://download.zotero.org/client/release/$version/Zotero-${version}_${platform}.zip" -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $env:ZOTERO_SHA256) {
+            throw "Unexpected Zotero $version archive digest for $platform"
+          }
+          Expand-Archive $archive $folder
+          $env:ZOTERO_BIN = (Get-ChildItem $folder -Filter zotero.exe -Recurse -File | Select-Object -First 1).FullName
+          if (-not $env:ZOTERO_BIN) { throw 'Zotero executable missing' }
+          # Keep this disposable host on the verified version across all three launches.
+          $distribution = Join-Path (Split-Path $env:ZOTERO_BIN) 'distribution'
+          New-Item -ItemType Directory -Force -Path $distribution | Out-Null
+          Set-Content -Path (Join-Path $distribution 'policies.json') -Encoding utf8NoBOM -Value '{"policies":{"DisableAppUpdate":true}}'
+          python scripts/zotero_engine_smoke.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/zotero_backend_pane_smoke.py
+
+      - name: Show test results
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path '.local-dev/reports') {
+            Get-ChildItem '.local-dev/reports' -Recurse -Include 'engine-smoke.json','zh-CN.json','en-US.json' |
+              ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName }
+          }
