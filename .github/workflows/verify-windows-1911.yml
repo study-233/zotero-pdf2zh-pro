@@ -84,6 +84,28 @@ jobs:
         working-directory: server
         run: uv run --no-project python -m unittest discover -s tests -p test_diagnostic_evidence.py
 
+      - name: Reproduce a slow SQLite writer before reading the diagnostic fixture
+        working-directory: server
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-project python - <<'PY'
+          import sys, time, unittest
+          from unittest.mock import patch
+          sys.path.insert(0, 'tests')
+          from diagnostic_evidence import EvidenceLedger
+          from test_diagnostic_evidence import EvidenceTests
+          write = EvidenceLedger._write_loop
+          def delayed(ledger):
+              time.sleep(1.15)
+              write(ledger)
+          with patch.object(EvidenceLedger, '_write_loop', delayed):
+              case = EvidenceTests('test_provider_retry_and_cancel_are_distinct_from_translation_validation')
+              result = unittest.TextTestRunner(verbosity=2).run(case)
+              if not result.wasSuccessful():
+                  sys.exit(1)
+          PY
+
       - name: Test native PDF engine, historical data and attachment exports
         working-directory: server
         env:
