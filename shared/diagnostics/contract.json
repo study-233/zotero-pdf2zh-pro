@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "schemaRevision": 9,
+  "schemaRevision": 10,
   "supportedSchemaVersions": [
     1
   ],
@@ -551,6 +551,16 @@
       ],
       "description": "译文占位符缺失、重复或顺序错误",
       "suggestion": "检查段落校验与占位符处理；补译前确认失败原因。"
+    },
+    "table_number_mismatch": {
+      "stage": "validation",
+      "retryable": true,
+      "requiredEvidence": [
+        "validationCode",
+        "page"
+      ],
+      "description": "表格单元格的数值、符号或顺序发生了变化",
+      "suggestion": "对照原表检查该单元格，并尝试补译。"
     },
     "unchanged_translation": {
       "stage": "validation",

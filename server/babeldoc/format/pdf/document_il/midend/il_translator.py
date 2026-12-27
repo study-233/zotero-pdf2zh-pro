@@ -4,6 +4,7 @@ from pdf2zh_pro.translator.request_budget import ParagraphRequestBudget
 
 from pdf2zh_pro.translator.validation import (
     validate_text, InvalidTranslation, canonicalize_placeholders, punctuation_only, validate_punctuation_spans,
+    table_numbers,
 )
 from pdf2zh_pro.translator.literal_tags import LiteralTags
 from pdf2zh_pro.translator.placeholder_repair import PlaceholderRepair
@@ -1212,6 +1213,8 @@ class ILTranslator:
                             for p in getattr(translate_input, "placeholders", []) if isinstance(p, FormulaPlaceholder)}
             translate_input.literal_tags = LiteralTags(text, formula_text)
             text = translate_input.unicode = translate_input.literal_tags.text
+            if getattr(paragraph, "layout_label", None) == "wired_table_cell":
+                translate_input.table_numbers = table_numbers(text)
             if stored_version == version:
                 restored = recovery.restored(paragraph, text)
                 if restored is None and translate_input.literal_tags.mapping:
@@ -1277,6 +1280,9 @@ class ILTranslator:
     def validate_paragraph_output(self, translate_input, output):
         validate_text(translate_input.unicode, output, self.translate_engine.lang_out,
                       not self.translation_config.disable_same_text_fallback)
+        expected = getattr(translate_input, "table_numbers", None)
+        if expected is not None and expected != table_numbers(output):
+            raise InvalidTranslation("table_number_mismatch")
         if getattr(translate_input, "input_version", None) == STYLE_INPUT_VERSION:
             validate_punctuation_spans(translate_input.unicode, output)
         tags = getattr(translate_input, "literal_tags", None)
