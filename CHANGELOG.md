@@ -5,7 +5,7 @@
 
 ## 未发布
 
-## v1.9.11 - 2026-12-27
+## v1.9.11 - 2026-12-30
 
 本次更新减少部分 PDF 的原文与译文叠印，并在翻译有框表格时核对单元格数值。
 
@@ -14,6 +14,8 @@
 - **密集矢量图**　减少散点图等图形的重复绘制指令，保留原有绘制顺序和裁剪范围。
 
 使用独立翻译服务时，请同步更新服务端，以启用以上 PDF 处理改进。
+
+[Zotero 插件](https://github.com/study-233/zotero-pdf2zh-pro/releases/download/v1.9.11/zotero-pdf2zh-pro.xpi) · [Windows x64 安装器](https://github.com/study-233/zotero-pdf2zh-pro/releases/download/v1.9.11/zotero-pdf2zh-pro-windows-x64-setup.exe) · [安装指南](https://study-233.github.io/zotero-pdf2zh-pro/guide/) · [完整变更](https://github.com/study-233/zotero-pdf2zh-pro/compare/v1.9.10...v1.9.11)
 
 ## v1.9.10 - 2026-12-27
 
