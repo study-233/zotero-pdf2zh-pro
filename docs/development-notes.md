@@ -536,9 +536,8 @@ PyPI Trusted Publisher 必须绑定：
 - Workflow：`publish-pypi.yml`
 - Environment：`pypi`
 
-Homebrew tap 是公开 source Formula：`study-233/homebrew-formula`。Formula 使用主仓库
-公开 HTTPS 地址，固定 `python@3.13` 和 git revision，不发布 bottles。发布脚本直接更新
-tap `main` 并等待 `formula-checks.yml`。
+Homebrew 配方位于共享仓库 [study-233/homebrew-tap](https://github.com/study-233/homebrew-tap)。本项目使用主仓库的公开 HTTPS 地址，固定 `python@3.13` 和 Git 提交，从源码安装，不发布 bottles。
+发布脚本只更新 `main` 上的 `Formula/zotero-pdf2zh-pro.rb`，并等待对应的 `formula-checks.yml` 检查。重试时按配方和工作流的最近变更查找检查记录，其他软件的更新不影响结果。
 
 普通同版本恢复发布只接受原提交。经用户明确要求替换同版本客户端时，使用
 `scripts/release.sh <version> --replace-existing <原提交完整 SHA>`：先确认原标签和后端

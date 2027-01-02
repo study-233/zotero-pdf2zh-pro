@@ -181,7 +181,8 @@ class WebsiteTests(unittest.TestCase):
         self.assertNotIn('[!TIP]', html)
         self.assertIn('<strong>提示</strong>', html)
         macos = (self.output / 'guide/macos/index.html').read_text(encoding='utf-8')
-        self.assertIn('brew install --build-from-source', ''.join(CodeText(macos).parts))
+        self.assertIn('brew tap study-233/tap\nbrew install --build-from-source study-233/tap/zotero-pdf2zh-pro',
+                      ''.join(CodeText(macos).parts))
         self.assertIn('language-bash', macos)
 
     def test_code_blocks_have_language_and_syntax_without_browser_scripts(self):
@@ -195,7 +196,7 @@ class WebsiteTests(unittest.TestCase):
         self.assertIn('<span class="tok-mi">4096</span>', example)
 
     def test_highlighting_preserves_copyable_source_and_escapes_unknown_languages(self):
-        for language, source in [('bash', 'brew tap study-233/formula\n'),
+        for language, source in [('bash', 'brew tap study-233/tap\n'),
                                  ('json', '{"example": "<script>alert(1)</script>", "n": 42}\n'),
                                  ('unknown-language', '<script>alert(1)</script>\n  keep spaces  \n'),
                                  ('', 'plain text & <tags>\n')]:

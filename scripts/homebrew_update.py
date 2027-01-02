@@ -16,7 +16,7 @@ import tempfile
 import time
 
 NAME = "zotero-pdf2zh-pro"
-TAP = "study-233/formula"
+TAP = "study-233/tap"
 FORMULA = f"{TAP}/{NAME}"
 PORT = 8890
 ACTIVE = {"stopping", "backup", "installing", "verifying", "restoring"}

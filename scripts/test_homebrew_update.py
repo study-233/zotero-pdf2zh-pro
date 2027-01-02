@@ -41,7 +41,7 @@ class Fixture(updater.Backend):
         exe = keg / "libexec/venv/bin/python"
         exe.write_text("#!/bin/sh\necho " + version + "\n")
         exe.chmod(0o700)
-        (keg / "INSTALL_RECEIPT.json").write_text(json.dumps({"source":{"tap":updater.TAP}}))
+        (keg / "INSTALL_RECEIPT.json").write_text(json.dumps({"source":{"tap":"study-233/tap"}}))
         self.opt.unlink(missing_ok=True)
         self.opt.symlink_to(keg)
         self.versions.append({"version":version})

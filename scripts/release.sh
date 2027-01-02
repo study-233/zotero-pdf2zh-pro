@@ -9,7 +9,7 @@ Build, validate, and publish a unified zotero-pdf2zh-pro release.
 
 The release includes the Zotero XPI and update manifest, PyPI wheel/sdist,
 Windows GUI ZIP, a local corresponding-source archive, and an optional
-update to the public source-only Homebrew tap. Add a matching CHANGELOG.md
+update to the source formula in the shared Homebrew tap. Add a matching CHANGELOG.md
 section first. Windows prefers local build and validation, then imports verified packages
 into Actions for publication. --build-source actions explicitly uses the remote builder.
 --docs-pr merges the prepared documentation PR after stable installers are public.
@@ -162,8 +162,8 @@ fi
 PRODUCT="zotero-pdf2zh-pro"
 TAG="v$VERSION"
 MAIN_REPO="study-233/zotero-pdf2zh-pro"
-TAP_REPO="study-233/homebrew-formula"
-TAP_URL="https://github.com/study-233/homebrew-formula.git"
+TAP_REPO="study-233/homebrew-tap"
+TAP_URL="https://github.com/$TAP_REPO.git"
 PYPI_CHECK_URL="https://pypi.org/simple/$PRODUCT/"
 WINDOWS_PACKAGE="dist/$PRODUCT-windows-x64.zip"
 WINDOWS_INSTALLER="dist/$PRODUCT-windows-x64-setup.exe"
@@ -530,8 +530,8 @@ fi
 
 if [[ "$UPDATE_TAP" -eq 1 && "$PUSH" -eq 1 ]]; then
     if [[ -z "$TAP_PATH" ]]; then
-        if [[ -d "$REPO_ROOT/../homebrew-formula/.git" ]]; then
-            TAP_PATH="$REPO_ROOT/../homebrew-formula"
+        if [[ -d "$REPO_ROOT/../homebrew-tap/.git" ]]; then
+            TAP_PATH="$REPO_ROOT/../homebrew-tap"
         else
             TAP_TEMP="$(mktemp -d)"
             TEMP_PATHS+=("$TAP_TEMP")
@@ -542,7 +542,15 @@ if [[ "$UPDATE_TAP" -eq 1 && "$PUSH" -eq 1 ]]; then
     [[ -d "$TAP_PATH/.git" ]] || die "Homebrew tap path is not a git repo: $TAP_PATH"
     [[ "$(git -C "$TAP_PATH" branch --show-current)" == "main" ]] || die "Homebrew tap must be on main"
     [[ -z "$(git -C "$TAP_PATH" status --porcelain)" ]] || die "Homebrew tap worktree is dirty"
+    for TAP_ORIGIN in "$(git -C "$TAP_PATH" remote get-url --all origin)" "$(git -C "$TAP_PATH" remote get-url --push --all origin)"; do
+        case "${TAP_ORIGIN%.git}" in
+            "https://github.com/$TAP_REPO"|"git@github.com:$TAP_REPO"|"ssh://git@github.com/$TAP_REPO") ;;
+            *) die "Homebrew tap origin must be $TAP_REPO" ;;
+        esac
+    done
     git -C "$TAP_PATH" pull --ff-only origin main
+    [[ "$(git -C "$TAP_PATH" rev-parse HEAD)" == "$(git -C "$TAP_PATH" rev-parse FETCH_HEAD)" ]] ||
+        die "Homebrew tap has unpublished commits"
 
     FORMULA_REL="Formula/zotero-pdf2zh-pro.rb"
     FORMULA="$TAP_PATH/$FORMULA_REL"
@@ -561,11 +569,13 @@ s/version "[^"]+"/version "$ENV{VERSION}"/;
         REPLACEMENT_TAP_PUSHED=1
         git -C "$TAP_PATH" push origin main
     fi
-    TAP_COMMIT="$(git -C "$TAP_PATH" rev-parse HEAD)"
+    # On resume, another package may have advanced main without triggering our checks.
+    TAP_COMMIT="$(git -C "$TAP_PATH" log -1 --first-parent --format=%H -- "$FORMULA_REL" .github/workflows/formula-checks.yml)"
+    [[ -n "$TAP_COMMIT" ]] || die "No Homebrew formula check commit found"
 
     TAP_RUN=""
     for _ in {1..30}; do
-        TAP_RUN="$(gh run list --repo "$TAP_REPO" --workflow formula-checks.yml \
+        TAP_RUN="$(gh run list --repo "$TAP_REPO" --workflow formula-checks.yml --branch main --event push \
             --commit "$TAP_COMMIT" --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
         [[ -n "$TAP_RUN" ]] && break
         sleep 2

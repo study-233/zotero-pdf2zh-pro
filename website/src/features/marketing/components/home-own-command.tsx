@@ -6,10 +6,10 @@ import { cn } from "@/shared/lib/utils";
 
 /** Keep the displayed command and copied text in sync. */
 const COMMAND_LINES = [
-  { anchor: "tap", text: "brew tap study-233/formula" },
+  { anchor: "tap", text: "brew tap study-233/tap" },
   {
     anchor: "install",
-    text: "brew install --build-from-source study-233/formula/zotero-pdf2zh-pro",
+    text: "brew install --build-from-source study-233/tap/zotero-pdf2zh-pro",
   },
   { anchor: "start", text: "brew services start zotero-pdf2zh-pro" },
 ] as const;
